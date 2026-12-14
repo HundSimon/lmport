@@ -1,0 +1,10 @@
+[project]
+name = "lmtools"
+version = "0.1.0"
+description = "Unpack LiveMaker games into packs for the lmport player"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.12"
+dependencies = [
+    "fonttools>=4.69.1",
+    "pylivemaker>=1.2.1",
+]

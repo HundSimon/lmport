@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Build an Android APK for one game pack.
+#   tools/build_android.sh <game.pak> <id> [title]
+#
+#   game.pak  made by tools/pack.py
+#   id        short lowercase id; the package becomes io.lmport.<id>
+#   title     launcher label (default: the project name stored in the pack)
+#
+# Output: dist/<id>.apk
+#
+# Environment:
+#   LMPORT_HOME       SDK, SDL source and build scratch (default
+#                     ~/.local/share/lmport). The NDK refuses paths with
+#                     spaces, so keep this outside such paths.
+#   LMPORT_JAVA_HOME  JDK 17 (default /usr/lib/jvm/java-17-openjdk)
+#   LMPORT_ABIS       ABIs to build (default "armeabi-v7a arm64-v8a");
+#                     "x86_64" makes an emulator-only test APK
+#   LMPORT_ICON       optional square PNG used as the launcher icon
+#   LMPORT_VERSION    integer versionCode (default 1)
+#   LMPORT_NO_SIGN=1  skip release signing (see tools/sign_apk.sh)
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ $# -lt 2 ]; then
+  sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+fi
+pak="$(realpath "$1")"; id="$2"; title="${3:-}"
+[ -f "$pak" ] || { echo "missing $pak (run tools/pack.py first)" >&2; exit 1; }
+[[ "$id" =~ ^[a-z][a-z0-9_]*$ ]] || { echo "id must be lowercase letters, digits or _: $id" >&2; exit 1; }
+
+L="${LMPORT_HOME:-$HOME/.local/share/lmport}"
+SDL_VER=2.32.10
+export ANDROID_HOME="$L/android-sdk" ANDROID_SDK_ROOT="$L/android-sdk"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+export ANDROID_USER_HOME="$L/android-user"
+export GRADLE_USER_HOME="$L/gradle"
+export JAVA_HOME="${LMPORT_JAVA_HOME:-/usr/lib/jvm/java-17-openjdk}"
+read -r -a ABIS <<< "${LMPORT_ABIS:-armeabi-v7a arm64-v8a}"
+
+for need in "$ANDROID_NDK_HOME/ndk-build" "$L/SDL2-$SDL_VER/Android.mk"; do
+  [ -e "$need" ] || { echo "missing $need (see README.md, Android build)" >&2; exit 1; }
+done
+
+# 1. SDL2 (once).
+need_sdl=0
+for abi in "${ABIS[@]}"; do [ -f "$L/sdl-build/libs/$abi/libSDL2.so" ] || need_sdl=1; done
+if [ $need_sdl = 1 ]; then
+  mkdir -p "$L/sdl-build/jni"
+  printf 'APP_ABI := %s\nAPP_PLATFORM := android-21\nAPP_STL := c++_shared\nAPP_OPTIM := release\n' "armeabi-v7a arm64-v8a x86_64" > "$L/sdl-build/jni/Application.mk"
+  echo "include \$(call my-dir)/../../SDL2-$SDL_VER/Android.mk" > "$L/sdl-build/jni/Android.mk"
+  (cd "$L/sdl-build" && "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=. -j"$(nproc)")
+fi
+
+# 2. The player (libmain.so) and the native libs the APK ships.
+LIBS="$ROOT/android/app/libs"
+mkdir -p "$LIBS"
+find "$LIBS" -name "*.so" -delete
+for abi in "${ABIS[@]}"; do
+  (cd "$ROOT/player" && RUSTFLAGS="-L $L/sdl-build/libs/$abi" \
+    cargo ndk -t "$abi" -P 21 -o "$L/jnilibs" build --release -p lmapp --lib)
+  mkdir -p "$LIBS/$abi"
+  cp "$L/sdl-build/libs/$abi/libSDL2.so" "$L/sdl-build/libs/$abi/libc++_shared.so" \
+     "$L/jnilibs/$abi/libmain.so" "$LIBS/$abi/"
+done
+echo "sdk.dir=$ANDROID_HOME" > "$ROOT/android/local.properties"
+
+# 3. Stage the pack (and icon) and build the APK.
+if [ -z "$title" ]; then
+  title="$(cd "$ROOT" && uv run python -c "
+import sys, json; sys.path.insert(0, 'tools')
+from pack import read_pak
+print(json.loads(read_pak(sys.argv[1])['game.json'])['title'])" "$pak")"
+fi
+stage="$L/stage/$id"
+rm -rf "$stage"
+mkdir -p "$stage/assets"
+ln -f "$pak" "$stage/assets/game.pak" 2>/dev/null || cp --reflink=auto "$pak" "$stage/assets/game.pak"
+if [ -n "${LMPORT_ICON:-}" ]; then
+  for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+    mkdir -p "$stage/res/mipmap-$d"
+    cp "$LMPORT_ICON" "$stage/res/mipmap-$d/ic_launcher.png"
+  done
+fi
+echo "== $id: $title"
+(cd "$ROOT/android" && ./gradlew --no-daemon -q assembleRelease \
+   -PgameId="$id" -PgameTitle="$title" -PgameDir="$stage" -Pabis="${ABIS[*]}" \
+   -PgameVersion="${LMPORT_VERSION:-1}")
+mkdir -p "$ROOT/dist"
+suffix=""; [ "${ABIS[*]}" = "armeabi-v7a arm64-v8a" ] || suffix="-${ABIS[*]// /-}"
+out="$ROOT/dist/$id$suffix.apk"
+cp "$ROOT/android/app/build/outputs/apk/release/app-release.apk" "$out"
+# Release APKs get your key when one is set up; otherwise they keep the
+# debug key Gradle used, which installs fine for testing.
+if [ -z "$suffix" ] && [ "${LMPORT_NO_SIGN:-}" != 1 ]; then
+  if [ -f "${LMPORT_KS:-$L/signing/lmport-release.p12}" ]; then
+    "$ROOT/tools/sign_apk.sh" "$out"
+  else
+    echo "no release keystore; $out is signed with the debug key"
+  fi
+fi
+ls -la "$out"

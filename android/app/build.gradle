@@ -1,0 +1,67 @@
+// One APK per game. Properties (set by tools/build_android.sh):
+//   gameId     short id used in the package name, e.g. mygame
+//   gameTitle  launcher label
+//   gameDir    directory holding game.pak (and optional icon.png)
+apply plugin: 'com.android.application'
+
+def gameId = project.findProperty('gameId') ?: 'game'
+def gameTitle = project.findProperty('gameTitle') ?: 'LiveMaker Game'
+def gameDir = project.findProperty('gameDir') ?: "${rootDir}/stage"
+def abis = (project.findProperty('abis') ?: 'armeabi-v7a arm64-v8a').split(' ')
+def ver = (project.findProperty('gameVersion') ?: '1').toInteger()
+
+def keystoreProps = new Properties()
+def keystoreFile = rootProject.file('../tools/keystore.properties')
+if (keystoreFile.exists()) {
+    keystoreFile.withInputStream { keystoreProps.load(it) }
+}
+
+android {
+    namespace 'org.libsdl.app'
+    compileSdkVersion 34
+    defaultConfig {
+        applicationId "io.lmport.${gameId}"
+        minSdkVersion 21
+        targetSdkVersion 34
+        versionCode ver
+        versionName "1.0.${ver}"
+        resValue 'string', 'app_name', gameTitle
+        ndk {
+            abiFilters(*abis)
+        }
+    }
+    signingConfigs {
+        release {
+            if (keystoreProps['storeFile']) {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig keystoreProps['storeFile'] ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+    sourceSets.main {
+        jniLibs.srcDirs = ['libs']
+        assets.srcDirs = ["${gameDir}/assets"]
+        res.srcDirs = ['src/main/res', "${gameDir}/res"]
+    }
+    // The game pack is read in place (seekable), so it must not be compressed.
+    aaptOptions {
+        noCompress 'pak'
+    }
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}

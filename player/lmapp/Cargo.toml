@@ -1,0 +1,21 @@
+[package]
+name = "lmapp"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "main"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "lmplayer"
+path = "src/bin.rs"
+
+[dependencies]
+lmcore = { path = "../lmcore" }
+sdl2 = { version = "0.37", default-features = false, features = ["unsafe_textures"] }
+lewton = "0.10"
+png = "0.17"
+fontdue = "0.9"
+libc = "0.2"

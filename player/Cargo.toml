@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["lmcore", "lmapp"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1

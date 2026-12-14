@@ -1,0 +1,24 @@
+/.venv/
+/tools/android-sdk
+/tools/dl/
+/player/target/
+*.pak
+/android/app/build/
+/android/.gradle/
+/android/build/
+/tools/SDL2-*
+/tools/cargo/
+/android/app/libs/
+/android/local.properties
+/android/sdl/
+/dist/
+*.apk
+/out/
+/scripts/
+# Signing material never belongs in the repo.
+*.p12
+*.jks
+*.keystore
+keystore.properties
+passphrase
+__pycache__/

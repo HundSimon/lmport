@@ -5,6 +5,7 @@
 //! and calls `SDL_main`, which opens `game.pak` from the APK assets.
 
 mod audio;
+mod ut;
 
 use lmcore::engine::{AudioCmd, DrawItem, DrawKind};
 use lmcore::{Engine, Host, Pak};
@@ -359,7 +360,11 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
     sdl2::hint::set("SDL_ANDROID_TRAP_BACK_BUTTON", "1");
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
-    let pak = Rc::new(RefCell::new(open_pak(path)?));
+    let mut pak = open_pak(path)?;
+    if ut::is_utage(&mut pak) {
+        return ut::run(&sdl, pak);
+    }
+    let pak = Rc::new(RefCell::new(pak));
     let font_data = pak.borrow_mut().read("font.ttf").ok_or("pack has no font.ttf")?;
     let font = Rc::new(Font {
         font: fontdue::Font::from_bytes(font_data, fontdue::FontSettings::default()).map_err(|e| e.to_string())?,

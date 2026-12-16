@@ -11,8 +11,14 @@ scripts (the `.lsb` files) and draws its components the way LiveMaker
 does, so the game's menus, save screens, CG album and scene replay all
 come from the game itself.
 
-lmport is not affiliated with the authors of LiveMaker. It contains no
-game data: you need your own copy of a game to build a pack from it.
+It also plays visual novels made with Utage, the novel engine for Unity
+(tested with 4.0.x). For those, a second engine (`player/utcore`) reads
+the scenario sheets and the game's uGUI screens exported from its Unity
+asset bundles, and the same frontend draws them.
+
+lmport is not affiliated with the authors of LiveMaker or Utage, and it
+contains none of their code. It contains no game data: you need your own
+copy of a game to build a pack from it.
 
 ## Status
 
@@ -34,6 +40,7 @@ Bug reports with the game's name and the script involved are welcome.
 
 ```
 player/lmcore   the engine: script VM, components, text, saves, LCM cinema
+player/utcore   the Utage engine: scenario commands, uGUI layout, saves
 player/lmapp    SDL2 frontend (desktop binary lmplayer, Android libmain.so)
 tools/          pack building (Python) and Android build scripts
 android/        Gradle project around SDL2's Android Java glue
@@ -56,6 +63,15 @@ uv run tools/pack.py /path/to/Game.exe out/mygame
 This extracts the game's archive, compiles its scripts to JSON, converts
 its images to PNG, and writes `out/mygame/game.pak`. Pack files contain
 the game's data: don't publish them.
+
+For a Utage game, point `tools/utage_pack.py` at the game folder (the
+one holding `<Name>_Data`). It reads the Unity data with UnityPy and
+TypeTreeGeneratorAPI. `--patch file.zip` (repeatable) lays a patch
+archive's files over the game's before packing:
+
+```sh
+uv run tools/utage_pack.py /path/to/GameFolder out/mygame
+```
 
 The font is subset to the characters the game uses and stored in the
 pack. Set `LMPORT_FONT` to use a font other than

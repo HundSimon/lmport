@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["lmcore", "lmapp"]
+members = ["lmcore", "lmapp", "utcore"]
 
 [profile.release]
 opt-level = 3

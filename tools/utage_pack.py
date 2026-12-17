@@ -16,6 +16,9 @@ What goes into the pak (same LMPK layout as tools/pack.py):
   dice/<path>/<atlas>.png its atlas images
   snd/<path>.ogg          an audio bundle, re-encoded to Ogg Vorbis
   ui.json, ui/*, fonts/*  the UI scene and what it uses (see utage_ui.py)
+
+Next to the pak it writes icon.png, the exe's icon, which
+build_android.sh turns into the APK's launcher icon.
 """
 
 import io
@@ -216,6 +219,22 @@ def cjk_fonts(scen, ui):
     return out
 
 
+def write_icon(game_dir, out):
+    """Save the game exe's largest icon as <out>/icon.png."""
+    from PIL import Image
+
+    from exe_icon import largest_icon
+
+    for exe in sorted(game_dir.glob("*.exe")):
+        if exe.name.startswith("UnityCrashHandler"):
+            continue
+        data = largest_icon(exe.read_bytes())
+        if data:
+            Image.open(io.BytesIO(data)).convert("RGBA").save(out / "icon.png")
+            print(f"{out / 'icon.png'}: from {exe.name}")
+            return
+
+
 def main():
     args = sys.argv[1:]
     patches, title = [], None
@@ -232,6 +251,7 @@ def main():
         args.remove("--ui-only")
     game_dir, out = Path(args[0]), Path(args[1])
     out.mkdir(parents=True, exist_ok=True)
+    write_icon(game_dir, out)
     root = find_root(game_dir)
     if ui_only:
         # Re-export only the UI scene into an existing pack.

@@ -16,7 +16,8 @@
 #   LMPORT_JAVA_HOME  JDK 17 (default /usr/lib/jvm/java-17-openjdk)
 #   LMPORT_ABIS       ABIs to build (default "armeabi-v7a arm64-v8a");
 #                     "x86_64" makes an emulator-only test APK
-#   LMPORT_ICON       optional square PNG used as the launcher icon
+#   LMPORT_ICON       square PNG for the launcher icon (default: icon.png
+#                     next to the pak, if there is one)
 #   LMPORT_VERSION    integer versionCode (default 1)
 #   LMPORT_NO_SIGN=1  skip release signing (see tools/sign_apk.sh)
 set -euo pipefail
@@ -76,11 +77,22 @@ stage="$L/stage/$id"
 rm -rf "$stage"
 mkdir -p "$stage/assets"
 ln -f "$pak" "$stage/assets/game.pak" 2>/dev/null || cp --reflink=auto "$pak" "$stage/assets/game.pak"
-if [ -n "${LMPORT_ICON:-}" ]; then
-  for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
-    mkdir -p "$stage/res/mipmap-$d"
-    cp "$LMPORT_ICON" "$stage/res/mipmap-$d/ic_launcher.png"
-  done
+# Launcher icon: LMPORT_ICON, else the icon.png the packer left next to
+# the pak; scaled once per density and shipped as mipmap/game_icon.
+icon="${LMPORT_ICON:-$(dirname "$pak")/icon.png}"
+rm -rf "$stage/res"
+if [ -f "$icon" ]; then
+  (cd "$ROOT" && uv run python - "$icon" "$stage/res" <<'PY'
+import sys
+from pathlib import Path
+from PIL import Image
+src = Image.open(sys.argv[1]).convert("RGBA")
+for d, px in [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)]:
+    out = Path(sys.argv[2]) / f"mipmap-{d}"
+    out.mkdir(parents=True, exist_ok=True)
+    src.resize((px, px), Image.LANCZOS).save(out / "game_icon.png")
+PY
+  )
 fi
 echo "== $id: $title"
 (cd "$ROOT/android" && ./gradlew --no-daemon -q assembleRelease \

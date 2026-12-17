@@ -26,6 +26,9 @@ android {
         versionCode ver
         versionName "1.0.${ver}"
         resValue 'string', 'app_name', gameTitle
+        // A game with its own icon ships it as mipmap/game_icon.
+        manifestPlaceholders = [appIcon: file("${gameDir}/res/mipmap-mdpi/game_icon.png").exists()
+                ? '@mipmap/game_icon' : '@mipmap/ic_launcher']
         ndk {
             abiFilters(*abis)
         }

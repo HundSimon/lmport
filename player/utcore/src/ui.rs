@@ -120,6 +120,9 @@ pub struct Ui {
     /// Transform id -> node.
     pub tf_at: HashMap<String, NodeId>,
     pub sprites: HashMap<String, [f32; 4]>,
+    /// Tight sprites: [left, top, w, h, full w, full h] of the stored image
+    /// inside the sprite's full rect.
+    pub trims: HashMap<String, [f32; 6]>,
     pub assets: Value,
     pub width: f32,
     pub height: f32,
@@ -135,6 +138,7 @@ impl Ui {
             comp_at: HashMap::new(),
             tf_at: HashMap::new(),
             sprites: HashMap::new(),
+            trims: HashMap::new(),
             assets: j["assets"].clone(),
             width,
             height,
@@ -145,6 +149,12 @@ impl Ui {
                 let b = &v["border"];
                 let f = |i: usize| b.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                 ui.sprites.insert(k.clone(), [f(0), f(1), f(2), f(3)]);
+                if let Some(t) = v["trim"].as_array().filter(|t| t.len() == 6) {
+                    let g = |i: usize| t[i].as_f64().unwrap_or(0.0) as f32;
+                    if g(4) > 0.0 && g(5) > 0.0 {
+                        ui.trims.insert(k.clone(), [g(0), g(1), g(2), g(3), g(4), g(5)]);
+                    }
+                }
             }
         }
         let nodes = match j["nodes"].as_object() {
@@ -477,6 +487,48 @@ impl Ui {
         for r in self.roots.clone() {
             self.layout_node(r, screen, None, 1.0);
         }
+        // Scroll views whose scrollbar auto-hides show it only when the content overflows.
+        let mut changed = false;
+        for n in 0..self.nodes.len() {
+            if self.nodes[n].dead || !self.nodes[n].active {
+                continue;
+            }
+            let Some(c) = self.comp(n, "ScrollRect") else { continue };
+            let autohide = c.data["m_VerticalScrollbarVisibility"].as_i64().unwrap_or(0) != 0;
+            let (content, bar) = (self.ref_node(&c.data["m_Content"]), self.ref_node(&c.data["m_VerticalScrollbar"]));
+            // The handle shows the visible fraction and the scroll position (top = 1).
+            if let (Some(content), Some(bar)) = (content, bar) {
+                let view = self.nodes[n].world.h.max(1.0);
+                let total = self.content_extent(content)[1].max(view);
+                let size = (view / total).clamp(0.0, 1.0);
+                let max = total - view;
+                let value = if max > 0.5 { 1.0 - (-self.nodes[content].scroll[1] / max).clamp(0.0, 1.0) } else { 1.0 };
+                if let Some(h) = self.comp(bar, "Scrollbar").and_then(|sb| self.ref_node(&sb.data["m_HandleRect"])) {
+                    let lo = (1.0 - size) * value;
+                    let (amin, amax) = ([0.0, lo], [1.0, lo + size]);
+                    if self.nodes[h].rect.amin != amin || self.nodes[h].rect.amax != amax {
+                        self.nodes[h].rect.amin = amin;
+                        self.nodes[h].rect.amax = amax;
+                        changed = true;
+                    }
+                }
+            }
+            if !autohide {
+                continue;
+            }
+            if let (Some(content), Some(bar)) = (content, bar) {
+                let need = self.content_extent(content)[1] > self.nodes[n].world.h + 0.5;
+                if self.nodes[bar].active != need {
+                    self.nodes[bar].active = need;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            for r in self.roots.clone() {
+                self.layout_node(r, screen, None, 1.0);
+            }
+        }
     }
 
     fn layout_node(&mut self, n: NodeId, parent: Rect, clip: Option<Rect>, alpha: f32) {
@@ -527,10 +579,11 @@ impl Ui {
     /// Scale a laid-out subtree about the node's pivot (its localScale).
     fn apply_scale(&mut self, n: NodeId) {
         let s = self.nodes[n].rect.scale;
-        if (s[0] - 1.0).abs() < 1e-4 && (s[1] - 1.0).abs() < 1e-4 {
+        // Root canvases are sized to the screen; their stored scale is meaningless.
+        if self.is_root_canvas(n) {
             return;
         }
-        if s[0] == 0.0 && s[1] == 0.0 {
+        if (s[0] - 1.0).abs() < 1e-4 && (s[1] - 1.0).abs() < 1e-4 {
             return;
         }
         let w = self.nodes[n].world;
@@ -633,6 +686,21 @@ impl Ui {
                     cur += r.w + space;
                 }
                 out[i] = Some(r);
+            }
+            // isAutoResize: the group shrinks or grows to its content around its pivot.
+            if d["isAutoResize"].as_i64().unwrap_or(0) != 0 || d["isAutoResize"].as_bool() == Some(true) {
+                let start = if vertical { area.y + fnum(&d["paddingTop"]) } else { area.x + fnum(&d["paddingLeft"]) };
+                let used = (cur - start - space).max(0.0)
+                    + if vertical { fnum(&d["paddingTop"]) + fnum(&d["paddingBottom"]) } else { fnum(&d["paddingLeft"]) + fnum(&d["paddingRight"]) };
+                let pv = node.rect.pivot;
+                let shift = if vertical { (area.h - used) * (1.0 - pv[1]) } else { (area.w - used) * pv[0] };
+                for r in out.iter_mut().flatten() {
+                    if vertical {
+                        r.y += shift;
+                    } else {
+                        r.x += shift;
+                    }
+                }
             }
             return Some(out);
         }
@@ -841,9 +909,8 @@ pub fn place(r: &RectT, parent: Rect) -> Rect {
     // Pivot position: anchor reference point plus anchored position.
     let px = ax0 + (ax1 - ax0) * r.pivot[0] + r.apos[0];
     let py = ay0 - (ay0 - ay1) * r.pivot[1] - r.apos[1];
-    let sw = w * r.scale[0].abs();
-    let sh = h * r.scale[1].abs();
-    Rect { x: px - sw * r.pivot[0], y: py - sh * (1.0 - r.pivot[1]), w: sw, h: sh }
+    // localScale is applied to the whole subtree afterwards (Ui::apply_scale).
+    Rect { x: px - w * r.pivot[0], y: py - h * (1.0 - r.pivot[1]), w, h }
 }
 
 #[cfg(test)]

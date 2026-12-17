@@ -166,6 +166,15 @@ pub struct System {
     pub stop_skip_choice: bool,
     #[serde(default)]
     pub first_run_done: bool,
+    /// Desktop only: full screen, and the mouse wheel for backlog/next page.
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default = "yes")]
+    pub mouse_wheel: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for System {
@@ -187,6 +196,8 @@ impl Default for System {
             skip_unread: true,
             stop_skip_choice: true,
             first_run_done: false,
+            fullscreen: false,
+            mouse_wheel: true,
         }
     }
 }
@@ -219,7 +230,7 @@ pub struct Engine {
     /// Characters of `glyphs` shown so far.
     pub shown: f32,
     pub typing: bool,
-    clear_next: bool,
+    pub(crate) clear_next: bool,
     /// The window was changed or hidden since the last text: show it empty-less (hidden).
     pub stale: bool,
     pub choices: Vec<Choice>,

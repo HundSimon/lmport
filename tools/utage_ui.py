@@ -16,7 +16,7 @@ Output entries:
                      {"sprite": key}, a texture {"image": key}, an audio clip
                      {"clip": key}, a TMP font {"font": name}, anything else
                      {"asset": "<class>:<name>"} (script assets also go in "assets").
-  ui/<key>.png       sprites, cropped from their atlases; border in ui.json
+  ui/<key>.png       sprites, cropped from their atlases; border and trim in ui.json
   ui/<key>.ogg       audio clips referenced by the scene
   fonts/<name>.ttf   font files embedded in the game (TMP atlases are skipped)
   loc/<name>.tsv     the UI string tables (Key, then one column per language)
@@ -114,7 +114,10 @@ class Scene:
                 or (t == "MonoBehaviour" and not name)):
             return {"comp": self.oid(o)}
         if t == "MonoBehaviour" and name.endswith(" SDF"):
-            return {"font": name}
+            face = self.font_face(o)
+            return {"font": name, "face": face} if face else {"font": name}
+        if t == "Material":
+            return self.material(o, name)
         if t == "MonoBehaviour" and name and name not in self.assets and not name.endswith((".scenarios", ".chapter")):
             self.assets[name] = None
             try:
@@ -130,6 +133,14 @@ class Scene:
             self.entries[f"ui/{key}.png"] = _png(s.image)
             b = s.m_Border
             self.sprites[key] = {"border": [b.x, b.y, b.z, b.w], "ppu": s.m_PixelsToUnits}
+            # Tight sprites keep only their opaque part; record where it sits
+            # in the full sprite rect (x from the left, y from the top).
+            try:
+                r, tr, off = s.m_Rect, s.m_RD.textureRect, s.m_RD.textureRectOffset
+                if abs(tr.width - r.width) > 0.5 or abs(tr.height - r.height) > 0.5:
+                    self.sprites[key]["trim"] = [off.x, r.height - off.y - tr.height, tr.width, tr.height, r.width, r.height]
+            except AttributeError:
+                pass
         return key
 
     def clip(self, o):
@@ -163,6 +174,8 @@ class Scene:
                 return {"type": name, "id": self.oid(o), "unreadable": True}
             out = {"type": name, "id": self.oid(o), "enabled": d.get("m_Enabled", 1)}
             out.update(self.clean(o, d))
+            if "m_fontAsset" in d and "m_sharedMaterial" in d:
+                out["material"] = self.ref(o, d["m_sharedMaterial"])
             return out
         if t in ("RectTransform", "Transform", "CanvasRenderer"):
             return None
@@ -170,6 +183,33 @@ class Scene:
         out = {"type": t, "id": self.oid(o)}
         out.update(self.clean(o, d))
         return out
+
+    def material(self, mo, name):
+        """A TMP material's outline settings, or none."""
+        try:
+            m = mo.read_typetree()
+            fl = dict(m["m_SavedProperties"]["m_Floats"])
+            co = dict(m["m_SavedProperties"]["m_Colors"])
+        except Exception:
+            return {"asset": f"Material:{name}"}
+        out = {"asset": f"Material:{name}"}
+        if fl.get("_OutlineWidth", 0.0) > 0.0:
+            c = co.get("_OutlineColor", {"r": 0, "g": 0, "b": 0, "a": 1})
+            out["outline"] = {
+                "width": round(fl["_OutlineWidth"], 4), "dilate": round(fl.get("_FaceDilate", 0.0), 4),
+                "ratio": round(fl.get("_ScaleRatioA", 1.0), 4), "grad": round(fl.get("_GradientScale", 4.0), 4),
+                "color": {k: round(v, 4) for k, v in c.items()},
+            }
+        return out
+
+    def font_face(self, fo):
+        """Ascent and line height per unit of font size, and the point size."""
+        try:
+            fi = fo.read_typetree()["m_FaceInfo"]
+            pt = fi["m_PointSize"]
+            return [round(fi["m_AscentLine"] / pt, 4), round(fi["m_LineHeight"] / pt, 4), pt]
+        except Exception:
+            return None
 
     def node(self, o):
         d = o.read_typetree()

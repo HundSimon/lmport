@@ -151,6 +151,34 @@ CJK_FONTS = {
 }
 
 
+# Unity's built-in font (LegacyRuntime) is Arial; Liberation Sans has the
+# same metrics. Set LMPORT_LATIN_FONT to use another file.
+LATIN_SRC = os.environ.get("LMPORT_LATIN_FONT", "/usr/share/fonts/liberation/LiberationSans-Regular.ttf")
+
+
+def legacy_font(ui):
+    """A subset of an Arial-compatible font for legacy uGUI Text, if one is installed."""
+    from fontTools import subset
+    from fontTools.ttLib import TTFont
+
+    if not os.path.exists(LATIN_SRC):
+        return {}
+    used = set(chr(c) for c in range(0x20, 0x7F))
+    for n in ui["nodes"].values():
+        for c in n["comps"]:
+            if c["type"] in ("Text", "UguiNovelText") and isinstance(c.get("m_Text"), str):
+                used |= set(c["m_Text"])
+    font = TTFont(LATIN_SRC)
+    opts = subset.Options()
+    opts.hinting = False
+    sub = subset.Subsetter(opts)
+    sub.populate(text="".join(sorted(used)))
+    sub.subset(font)
+    buf = io.BytesIO()
+    font.save(buf)
+    return {"fonts/legacy.ttf": buf.getvalue()}
+
+
 def cjk_fonts(scen, ui):
     """Subsets of Noto Sans CJK, one per script, cut to the characters used."""
     from fontTools import subset
@@ -214,6 +242,7 @@ def main():
         ui = scene.export()
         entries["ui.json"] = json.dumps(ui, ensure_ascii=False, separators=(",", ":")).encode()
         entries.update(scene.entries)
+        entries.update(legacy_font(ui))
         count, size = write_pak(entries, out / "game.pak")
         print(f"{out / 'game.pak'}: {count} entries, {size / 2**20:.1f} MiB (ui only)")
         return
@@ -239,6 +268,7 @@ def main():
     entries.update(scene.entries)
     entries.update(scene.fonts())
     entries.update(cjk_fonts(scen, ui))
+    entries.update(legacy_font(ui))
 
     game = {
         "engine": "utage",

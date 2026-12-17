@@ -47,8 +47,18 @@ impl Fonts {
             "Thai" => "thsarabunnew",
             _ => "ja",
         };
-        let mut v: Vec<usize> = (0..self.list.len()).collect();
+        let general = |n: &str| matches!(n, "ja" | "ko" | "sc" | "tc") || n.starts_with("thsarabunnew");
+        let mut v: Vec<usize> = (0..self.list.len()).filter(|&i| general(&self.list[i].0)).collect();
         v.sort_by_key(|&i| if self.list[i].0 == first { 0 } else { 1 });
+        v
+    }
+    /// The chain for a text that names its own font: that font first.
+    fn order_for(&self, font: Option<&str>, lang: &str) -> Vec<usize> {
+        let mut v = self.order(lang);
+        if let Some(i) = font.and_then(|f| self.list.iter().position(|x| x.0 == f)) {
+            v.retain(|&j| j != i);
+            v.insert(0, i);
+        }
         v
     }
     fn pick(&self, order: &[usize], ch: char) -> usize {
@@ -92,6 +102,17 @@ fn halve(w: u32, h: u32, px: &[u8]) -> (u32, u32, Vec<u8>) {
     (nw, nh, out)
 }
 
+fn encode_png(w: u32, h: u32, px: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        let mut wr = enc.write_header().ok()?;
+        wr.write_image_data(px).ok()?;
+    }
+    Some(out)
+}
+
 fn decode_png(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(data));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -130,7 +151,11 @@ impl Gfx {
             if std::env::var("UT_DEBUG").is_ok() {
                 eprintln!("load {key}");
             }
-            let (w, h, mut px) = if let Some((entry, pat)) = base.split_once(".json#") {
+            let (w, h, mut px) = if let Some(rest) = base.strip_prefix("thumb:") {
+                // A save slot's captured frame: thumb:<slot>:<version>.
+                let slot: usize = rest.split(':').next()?.parse().ok()?;
+                decode_png(&app.thumbs.get(&slot)?.1)?
+            } else if let Some((entry, pat)) = base.split_once(".json#") {
                 let entry = format!("{entry}.json");
                 let entry = entry.as_str();
                 self.dice(app, entry, pat)?
@@ -267,6 +292,15 @@ struct TextStyle {
     wrap: bool,
     spacing: f32,
     bold: bool,
+    /// The pack font the text asks for ("legacy" is Unity's built-in Arial).
+    font: Option<String>,
+    /// TMP material outline: reach outside the glyph per unit of font size, and colour.
+    outline: Option<(f32, [f32; 4])>,
+    /// TMP character spacing, as a share of the font size.
+    cspace: f32,
+    /// Baseline below the line top, and line height, per unit of size.
+    asc: f32,
+    lh: f32,
 }
 
 fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
@@ -279,7 +313,11 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                 if size <= 0.0 {
                     size = fnum(&d["m_fontSizeBase"]).max(24.0);
                 }
-                // Per-language size from the localization text setting.
+                let mut spacing = fnum(&d["m_lineSpacing"]);
+                let mut face = &d["m_fontAsset"]["face"];
+                let mut mat = &d["material"];
+                // Per-language size, line spacing, font and material from the
+                // localization text setting.
                 for c2 in &node.comps {
                     if c2.kind == "UguiLocalizeTextSettingTMP" {
                         if let Some(list) = c2.data["settingList"].as_array() {
@@ -288,10 +326,33 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                                 if s > 0.0 {
                                     size = s;
                                 }
+                                if e["lineSpacing"].is_number() {
+                                    spacing = fnum(&e["lineSpacing"]);
+                                }
+                                if e["font"]["face"].is_array() {
+                                    face = &e["font"]["face"];
+                                }
+                                if e["fontMaterial"].is_object() {
+                                    mat = &e["fontMaterial"];
+                                }
                             }
                         }
                     }
                 }
+                // Ascent and line height per unit of size; TMP's defaults
+                // when the font gave none.
+                let (asc, lh, point) = match face.as_array() {
+                    Some(f) if f.len() == 3 => (fnum(&f[0]), fnum(&f[1]), fnum(&f[2])),
+                    _ => (1.0, 1.26, 0.0),
+                };
+                // TMP outline: the SDF value 0.5 spans GradientScale atlas
+                // pixels; the face edge moves out by dilate/2 and the outline
+                // reaches width/2 past it.
+                let ol = &mat["outline"];
+                let outline = (ol.is_object() && point > 0.0).then(|| {
+                    let reach = (fnum(&ol["width"]) + fnum(&ol["dilate"])) * 0.5 * fnum(&ol["ratio"]) * fnum(&ol["grad"]) / point;
+                    (reach, color(&ol["color"]))
+                });
                 let ha = d["m_HorizontalAlignment"].as_i64().unwrap_or(1);
                 let va = d["m_VerticalAlignment"].as_i64().unwrap_or(256);
                 let h = if ha & 2 != 0 { 1 } else if ha & 4 != 0 { 2 } else { 0 };
@@ -304,8 +365,14 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                     h,
                     v,
                     wrap: d["m_enableWordWrapping"].as_i64() != Some(0) && d["m_TextWrappingMode"].as_i64() != Some(0),
-                    spacing: fnum(&d["m_lineSpacing"]),
+                    spacing,
+                    asc,
+                    lh,
                     bold: d["m_fontStyle"].as_i64().unwrap_or(0) & 1 != 0,
+                    // "LiberationSans SDF" -> fonts/liberationsans.*
+                    font: d["m_fontAsset"]["font"].as_str().map(|f| f.trim_end_matches(" SDF").replace(' ', "").to_lowercase()),
+                    cspace: fnum(&d["m_characterSpacing"]) / 100.0,
+                    outline,
                 });
             }
             "Text" | "UguiNovelText" => {
@@ -322,6 +389,11 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                     wrap: f["m_HorizontalOverflow"].as_i64() != Some(1),
                     spacing: (fnum(&f["m_LineSpacing"]) - 1.0) * 100.0,
                     bold: f["m_FontStyle"].as_i64().unwrap_or(0) & 1 != 0,
+                    font: matches!(f["m_Font"]["asset"].as_str(), Some("Font:LegacyRuntime" | "Font:Arial")).then(|| "legacy".to_string()),
+                    outline: None,
+                    cspace: 0.0,
+                    asc: 1.05,
+                    lh: 1.3,
                 });
             }
             _ => {}
@@ -338,11 +410,12 @@ struct Line {
 }
 
 /// Break glyphs into lines that fit `width` (CJK breaks anywhere, Latin at spaces).
-fn layout_lines(fonts: &Fonts, order: &[usize], gl: &[Glyph], base: f32, width: f32, wrap: bool) -> Vec<Line> {
+/// `cs` is extra space after each glyph, as a share of its font size.
+fn layout_lines(fonts: &Fonts, order: &[usize], gl: &[Glyph], base: f32, width: f32, wrap: bool, cs: f32) -> Vec<Line> {
     let adv = |g: &Glyph| -> f32 {
         let size = gsize(g, base);
         let fi = fonts.pick(order, g.ch);
-        fonts.list[fi].1.metrics(g.ch, size).advance_width
+        fonts.list[fi].1.metrics(g.ch, size).advance_width + cs * size
     };
     let mut lines = Vec::new();
     let mut start = 0;
@@ -443,7 +516,7 @@ impl Ctx<'_> {
     fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
         if let Some(r) = self.r(x, y, w, h) {
             self.canvas.set_blend_mode(BlendMode::Blend);
-            self.canvas.set_draw_color(Color::RGBA((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8));
+            self.canvas.set_draw_color(Color::RGBA((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (linear_alpha(c) * 255.0) as u8));
             let _ = self.canvas.fill_rect(r);
         }
     }
@@ -452,7 +525,7 @@ impl Ctx<'_> {
         let Some(dst) = self.r(x, y, w, h) else { return };
         if let Some(img) = self.gfx.image(app, key) {
             img.tex.set_color_mod((tint[0] * 255.0) as u8, (tint[1] * 255.0) as u8, (tint[2] * 255.0) as u8);
-            img.tex.set_alpha_mod((tint[3].clamp(0.0, 1.0) * 255.0) as u8);
+            img.tex.set_alpha_mod((linear_alpha(tint) * 255.0) as u8);
             let _ = self.canvas.copy(&img.tex, src, dst);
         }
     }
@@ -485,34 +558,44 @@ impl Ctx<'_> {
         }
     }
 
-    fn text(&mut self, app: &App, gl: &[Glyph], shown: usize, r: Rect, st: &TextStyle, alpha: f32) {
+    /// Draws the text and returns the pen position after the last shown glyph
+    /// (x, baseline) in canvas units.
+    fn text(&mut self, app: &App, gl: &[Glyph], shown: usize, r: Rect, st: &TextStyle, alpha: f32) -> Option<(f32, f32)> {
         if gl.is_empty() {
-            return;
+            return None;
         }
-        let order = self.fonts.order(app.lang_name());
+        let mut end = None;
+        let order = self.fonts.order_for(st.font.as_deref(), app.lang_name());
         let mut size = st.size;
-        let line_gap = |s: f32| s * (1.3 + st.spacing / 100.0);
-        let mut lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap);
+        let line_gap = |s: f32| s * (st.lh + st.spacing / 100.0);
+        // Text block height: line pitches between lines, one line height for the last.
+        let block = |lines: &[Line]| -> f32 {
+            let n = lines.len();
+            lines.iter().enumerate().map(|(i, l)| if i + 1 == n { l.size * st.lh } else { line_gap(l.size) }).sum()
+        };
+        let mut lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap, st.cspace);
         if st.auto {
             while size > st.min {
-                let total: f32 = lines.iter().map(|l| line_gap(l.size)).sum();
+                let total = block(&lines);
                 let widest = lines.iter().map(|l| l.width).fold(0.0, f32::max);
                 if total <= r.h + 1.0 && widest <= r.w + 1.0 {
                     break;
                 }
                 size = (size - 2.0).max(st.min);
-                lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap);
+                lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap, st.cspace);
             }
         }
-        let total: f32 = lines.iter().map(|l| line_gap(l.size)).sum();
+        let total = block(&lines);
         let mut y = r.y + match st.v {
             1 => (r.h - total) / 2.0,
             2 => r.h - total,
             _ => 0.0,
         };
-        for line in &lines {
+        // Glyphs to draw: font, char, pixel size, position, colour, bold.
+        let mut placed: Vec<(usize, char, u32, i32, i32, [f32; 4], bool)> = Vec::new();
+        'lines: for line in &lines {
             let lh = line_gap(line.size);
-            let base_y = y + line.size * 1.05;
+            let base_y = y + line.size * st.asc;
             let mut x = r.x + match st.h {
                 1 => (r.w - line.width) / 2.0,
                 2 => r.w - line.width,
@@ -520,7 +603,7 @@ impl Ctx<'_> {
             };
             for i in line.start..line.end {
                 if i >= shown {
-                    return;
+                    break 'lines;
                 }
                 let g = &gl[i];
                 let gs = if g.style.size.is_some() { gsize(g, size) } else { size };
@@ -530,23 +613,64 @@ impl Ctx<'_> {
                 let bold = st.bold || g.style.bold;
                 let scale = self.scale;
                 let (ox, oy) = self.off;
-                if let Some((tex, xmin, ymin, w, h, adv)) = self.gfx.glyph(self.fonts, fi, g.ch, px) {
+                if let Some((_, xmin, ymin, w, h, adv)) = self.gfx.glyph(self.fonts, fi, g.ch, px) {
                     if *w > 0 {
-                        tex.set_color_mod((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
-                        tex.set_alpha_mod((c[3] * alpha * 255.0) as u8);
                         let gx = (ox + x * scale).round() as i32 + *xmin;
                         let gy = (oy + base_y * scale).round() as i32 - *ymin - *h as i32;
-                        let _ = self.canvas.copy(tex, None, SRect::new(gx, gy, *w, *h));
-                        if bold {
-                            let _ = self.canvas.copy(tex, None, SRect::new(gx + 1, gy, *w, *h));
-                        }
+                        placed.push((fi, g.ch, px, gx, gy, c, bold));
                     }
-                    x += *adv / scale;
+                    x += *adv / scale + st.cspace * gs;
+                    end = Some((x, base_y));
                 }
             }
             y += lh;
         }
+        // The outline goes under every face: stamp each glyph around a ring.
+        if let Some((reach, oc)) = st.outline {
+            let r = reach * size * self.scale;
+            if r >= 0.3 {
+                let steps = if r > 2.5 { 16 } else { 8 };
+                let rings: &[f32] = if r > 1.5 { &[1.0, 0.5] } else { &[1.0] };
+                for &(fi, ch, px, gx, gy, c, _) in &placed {
+                    if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px) {
+                        tex.set_color_mod((oc[0] * 255.0) as u8, (oc[1] * 255.0) as u8, (oc[2] * 255.0) as u8);
+                        tex.set_alpha_mod((oc[3] * c[3] * alpha * 255.0) as u8);
+                        for &k in rings {
+                            for s in 0..steps {
+                                let a = s as f32 * std::f32::consts::TAU / steps as f32;
+                                let (dx, dy) = ((a.cos() * r * k).round() as i32, (a.sin() * r * k).round() as i32);
+                                let _ = self.canvas.copy(tex, None, SRect::new(gx + dx, gy + dy, *w, *h));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (fi, ch, px, gx, gy, c, bold) in placed {
+            if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px) {
+                tex.set_color_mod((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
+                tex.set_alpha_mod((c[3] * alpha * 255.0) as u8);
+                let _ = self.canvas.copy(tex, None, SRect::new(gx, gy, *w, *h));
+                if bold {
+                    let _ = self.canvas.copy(tex, None, SRect::new(gx + 1, gy, *w, *h));
+                }
+            }
+        }
+        end
     }
+}
+
+/// Unity blends in linear light (the games use Linear colour space). A black
+/// translucent layer keeps more of what is under it than an sRGB blend would:
+/// black at alpha a leaves (1-a)^(1/2.2) of the colour, whatever is below.
+/// This alpha gives that exact result in an sRGB blend. Other colours have no
+/// such fixed answer, so they keep their alpha.
+fn linear_alpha(c: [f32; 4]) -> f32 {
+    let a = c[3].clamp(0.0, 1.0);
+    if a >= 1.0 || c[0].max(c[1]).max(c[2]) > 0.01 {
+        return a;
+    }
+    1.0 - (1.0 - a).powf(1.0 / 2.2)
 }
 
 fn node_tint(app: &App, n: NodeId) -> [f32; 4] {
@@ -579,12 +703,43 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
                 match sprite {
                     Some(key) => {
                         let sk = key.trim_start_matches("ui/").trim_end_matches(".png").to_string();
+                        // A tight sprite's image covers only part of its rect.
+                        let trim = app.ui.trims.get(&sk).copied();
+                        let inner = |r: Rect| match trim {
+                            Some([l, t, w, h, fw, fh]) => Rect { x: r.x + l / fw * r.w, y: r.y + t / fh * r.h, w: w / fw * r.w, h: h / fh * r.h },
+                            None => r,
+                        };
                         let border = app.ui.sprites.get(&sk).copied().unwrap_or([0.0; 4]);
                         let ty = d["m_Type"].as_i64().unwrap_or(0);
                         if ty == 1 && border.iter().any(|&b| b > 0.0) && node.image.is_none() {
                             let ppu = fnum(&d["m_PixelsPerUnitMultiplier"]).max(0.01);
-                            let b = border.map(|x| x / ppu);
-                            cx.sliced(app, &key, r, b, col, d["m_FillCenter"].as_i64() != Some(0));
+                            // A trimmed sprite: the mesh is inset by the cut-away padding
+                            // and the corners lose the same amount.
+                            let pad = match trim {
+                                Some([l, t, w, h, fw, fh]) => [l, fh - t - h, fw - l - w, t],
+                                None => [0.0; 4],
+                            };
+                            let q = Rect { x: r.x + pad[0] / ppu, y: r.y + pad[3] / ppu, w: r.w - (pad[0] + pad[2]) / ppu, h: r.h - (pad[1] + pad[3]) / ppu };
+                            let b = [0, 1, 2, 3].map(|i| ((border[i] - pad[i]).max(0.0)) / ppu);
+                            cx.sliced(app, &key, q, b, col, d["m_FillCenter"].as_i64() != Some(0));
+                        } else if ty == 2 && node.image.is_none() {
+                            // Tiled: repeat the sprite at its own size from the top left.
+                            if let Some((iw, ih)) = cx.img_size(app, &key) {
+                                let ppu = fnum(&d["m_PixelsPerUnitMultiplier"]).max(0.01);
+                                let (tw, th) = (iw as f32 / ppu, ih as f32 / ppu);
+                                let mut y = 0.0;
+                                while y < r.h {
+                                    let mut x = 0.0;
+                                    let h = th.min(r.h - y);
+                                    while x < r.w {
+                                        let w = tw.min(r.w - x);
+                                        let src = SRect::new(0, 0, ((w / tw * iw as f32).ceil() as u32).max(1), ((h / th * ih as f32).ceil() as u32).max(1));
+                                        cx.blit(app, &key, Some(src), r.x + x, r.y + y, w, h, col);
+                                        x += tw;
+                                    }
+                                    y += th;
+                                }
+                            }
                         } else if ty == 3 && d["m_FillMethod"].as_i64() == Some(0) {
                             let amt = fnum(&d["m_FillAmount"]).clamp(0.0, 1.0);
                             if let Some((iw, ih)) = cx.img_size(app, &key) {
@@ -593,12 +748,18 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
                             }
                         } else if d["m_PreserveAspect"].as_i64() == Some(1) || node.image.is_some() {
                             if let Some((iw, ih)) = cx.img_size(app, &key) {
-                                let s = (r.w / iw as f32).min(r.h / ih as f32);
-                                let (w, h) = (iw as f32 * s, ih as f32 * s);
-                                cx.blit(app, &key, None, r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h, col);
+                                let (fw, fh) = match trim {
+                                    Some(t) => (t[4], t[5]),
+                                    None => (iw as f32, ih as f32),
+                                };
+                                let s = (r.w / fw).min(r.h / fh);
+                                let (w, h) = (fw * s, fh * s);
+                                let q = inner(Rect { x: r.x + (r.w - w) / 2.0, y: r.y + (r.h - h) / 2.0, w, h });
+                                cx.blit(app, &key, None, q.x, q.y, q.w, q.h, col);
                             }
                         } else {
-                            cx.blit(app, &key, None, r.x, r.y, r.w, r.h, col);
+                            let q = inner(r);
+                            cx.blit(app, &key, None, q.x, q.y, q.w, q.h, col);
                         }
                     }
                     None => cx.fill(r.x, r.y, r.w, r.h, col),
@@ -633,7 +794,7 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
                 if Some(n) == app.message_text {
                     let gl = app.e.glyphs.clone();
                     let shown = app.e.shown as usize;
-                    cx.text(app, &gl, shown, r, &st, alpha);
+                    app.text_end = cx.text(app, &gl, shown, r, &st, alpha);
                 } else if let Some(t) = app.ui.text_of(n) {
                     let t = t.replace('\u{200b}', "");
                     if t.is_empty() {
@@ -646,6 +807,38 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
             }
             _ => {}
         }
+    }
+}
+
+/// Message windows with isLinkPositionIconBrPage put the page icon's root at
+/// the end of the text, using where the last frame's text ended.
+fn link_icon(app: &mut App) {
+    let Some((ex, ey)) = app.text_end else { return };
+    let Some(mt) = app.message_text else { return };
+    // The window that owns the message text.
+    let mut w = app.ui.nodes[mt].parent;
+    while let Some(n) = w {
+        let c = app.ui.nodes[n].comps.iter().find(|c| c.kind.starts_with("AdvUguiMessageWindow") && c.data.get("iconBrPage").is_some());
+        if let Some(c) = c {
+            if c.data["isLinkPositionIconBrPage"].as_i64() != Some(1) {
+                return;
+            }
+            // Both icons (page break and input wait) share the same rig.
+            let icons: Vec<NodeId> = [c.data["iconBrPage"].clone(), c.data["iconWaitInput"].clone()].iter().filter_map(|r| app.ui.ref_node(r)).collect();
+            for icon in icons {
+                let wr = app.ui.nodes[icon].world;
+                let (dx, dy) = (ex - wr.x - wr.w * 0.5, ey - wr.y - wr.h * 0.5);
+                let mut stack = vec![icon];
+                while let Some(k) = stack.pop() {
+                    let nd = &mut app.ui.nodes[k];
+                    nd.world.x += dx;
+                    nd.world.y += dy;
+                    stack.extend(nd.children.iter().copied());
+                }
+            }
+            return;
+        }
+        w = app.ui.nodes[n].parent;
     }
 }
 
@@ -828,8 +1021,16 @@ fn play_audio(app: &mut App, mixer: &audio::Shared, cache: &mut HashMap<String, 
 }
 
 fn now_string() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
-    // Civil date from days since 1970 (UTC).
+    let mut secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    // Local time: add the zone's offset from UTC.
+    unsafe {
+        let t = secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&t, &mut tm).is_null() {
+            secs += tm.tm_gmtoff as i64;
+        }
+    }
+    // Civil date from days since 1970.
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let z = days + 719468;
@@ -841,7 +1042,35 @@ fn now_string() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (m <= 2) as i64;
-    format!("{y}/{m:02}/{d:02} {:02}:{:02}", rem / 3600, rem % 3600 / 60)
+    format!("{y}/{m:02}/{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Write a slot's thumbnail next to its save, or remove a stale one.
+fn write_thumb(app: &App, dir: &std::path::Path, i: usize) {
+    let path = dir.join(format!("thumb{i}.png"));
+    match app.thumbs.get(&i) {
+        Some((_, png)) => {
+            let _ = std::fs::write(path, png);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Write the auto save (slot 0) and the system data to disk.
+fn auto_save(app: &mut App, dir: &std::path::Path) {
+    app.auto_save();
+    for r in std::mem::take(&mut app.requests) {
+        if let Request::SaveSlot(i) = r {
+            app.set_slot_date(i, &now_string());
+            if let Some(s) = app.slot_json(i) {
+                let _ = std::fs::write(dir.join(format!("slot{i}.json")), s);
+            }
+            write_thumb(&app, dir, i);
+        }
+    }
+    let _ = std::fs::write(dir.join("system.json"), app.system_json());
 }
 
 pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
@@ -877,6 +1106,9 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
         if let Ok(s) = std::fs::read_to_string(save_dir.join(format!("slot{i}.json"))) {
             app.load_slot_json(i, &s);
         }
+        if let Ok(t) = std::fs::read(save_dir.join(format!("thumb{i}.png"))) {
+            app.load_thumb(i, t);
+        }
     }
     let (gw, gh) = (app.ui.width, app.ui.height);
 
@@ -899,9 +1131,17 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
         ww = (gw * s) as u32;
         wh = (gh * s) as u32;
     }
+    // UT_WINDOW=WxH fixes the window size (for screenshot comparisons).
+    if let Some((w, h)) = std::env::var("UT_WINDOW").ok().and_then(|v| {
+        let (a, b) = v.split_once('x')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    }) {
+        (ww, wh) = (w, h);
+    }
     let mut wb = video.window(&title, ww, wh);
     wb.position_centered().resizable().allow_highdpi();
-    if cfg!(target_os = "android") {
+    app.desktop = !cfg!(target_os = "android");
+    if !app.desktop || (app.e.sys.fullscreen && std::env::var("UT_WINDOW").is_err()) {
         wb.fullscreen_desktop();
     }
     let window = wb.build().map_err(|e| e.to_string())?;
@@ -926,6 +1166,10 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
         std::env::var("UT_SCRIPT").ok().map(|s| s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
     let mut sc_wait = 0u32;
     let mut shot_to: Option<String> = None;
+    let (mut play_left, mut play_started, mut play_stuck, mut play_pc) = (0u64, false, 0u32, usize::MAX);
+    let mut play_seen: std::collections::HashSet<String> = Default::default();
+    let mut play_sheet = String::new();
+    let mut play_rev = false;
 
     'main: loop {
         let (ow, oh) = canvas.output_size()?;
@@ -940,11 +1184,14 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
         let evs: Vec<Event> = events.poll_iter().collect();
         for ev in evs {
             match ev {
-                Event::Quit { .. } => break 'main,
+                Event::Quit { .. } => {
+                    auto_save(&mut app, &save_dir);
+                    break 'main;
+                }
                 Event::Window { win_event: WindowEvent::FocusLost, .. } if cfg!(target_os = "android") => paused = true,
                 Event::Window { win_event: WindowEvent::FocusGained, .. } => paused = false,
                 Event::AppWillEnterBackground { .. } => {
-                    let _ = std::fs::write(save_dir.join("system.json"), app.system_json());
+                    auto_save(&mut app, &save_dir);
                     paused = true;
                 }
                 Event::AppDidEnterForeground { .. } => paused = false,
@@ -1016,6 +1263,8 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
         if let Some(sc) = script.as_mut() {
             if sc_wait > 0 {
                 sc_wait -= 1;
+            } else if play_left > 0 {
+                // A `play` runs to its end before the next command.
             } else if let Some(cmd) = sc.pop_front() {
                 let w: Vec<&str> = cmd.split_whitespace().collect();
                 match w.as_slice() {
@@ -1026,14 +1275,22 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
                         app.click(x, y);
                     }
                     ["tap"] => app.e.tap(),
-                    ["name", v] => {
+                    ["name", rest @ ..] => {
                         if let Some((p, _)) = editing.take() {
                             text_util.stop();
-                            app.text_entered(&p, v);
+                            app.text_entered(&p, &rest.join(" "));
                         }
                     }
                     ["back"] => app.back(),
                     ["skip", on] => app.e.skip = *on == "1",
+                    // Play on its own for n frames: skip, default name, choices
+                    // in an order that reaches every branch; stops at the title.
+                    ["play", n, mode @ ..] => {
+                        play_left = n.parse().unwrap_or(0);
+                        play_started = false;
+                        // "rev": prefer the last unseen choice, for the other branches.
+                        play_rev = mode.first() == Some(&"rev");
+                    }
                     ["shot", f] => shot_to = Some(f.to_string()),
                     ["dump"] => {
                         let st = app.e.stage();
@@ -1066,10 +1323,64 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
+        // A `play` run fast-forwards: several engine steps per frame.
+        let steps = if play_left > 0 { 16 } else { 1 };
+        for _ in 0..steps {
+        if play_left > 0 {
+            play_left -= 1;
+            if app.in_game() {
+                play_started = true;
+                // Skip everything, read or not (a tap would end the skip).
+                app.e.sys.skip_unread = true;
+                app.e.skip = true;
+                if let Some((p, _)) = editing.take() {
+                    text_util.stop();
+                    app.text_entered(&p, "");
+                }
+                if app.e.wait == Wait::Choice && !app.e.choices.is_empty() {
+                    let cs = &app.e.choices;
+                    let unseen = |c: &&utcore::engine::Choice| !play_seen.contains(&c.label);
+                    // The chapter menu always goes in order; story choices may go in reverse.
+                    let menu = cs.iter().any(|c| c.label.starts_with("*Epi"));
+                    let i = if play_rev && !menu { cs.iter().rposition(|c| unseen(&c)) } else { cs.iter().position(|c| unseen(&c)) }.unwrap_or(cs.len() - 1);
+                    let l = cs[i].label.clone();
+                    eprintln!("PLAY choose {i}/{} {l}", cs.len());
+                    play_seen.insert(l);
+                    app.pick_choice(i);
+                }
+                let sheet = app.e.scen.rows.get(app.e.pc).map(|r| r.sheet.clone()).unwrap_or_default();
+                if sheet != play_sheet {
+                    play_sheet = sheet.clone();
+                    eprintln!("PLAY sheet {play_sheet}");
+                }
+                if app.e.pc == play_pc {
+                    play_stuck += 1;
+                    if play_stuck == 600 {
+                        eprintln!("PLAY stuck at {sheet}:{} wait {:?}", app.e.pc, app.e.wait);
+                    }
+                } else {
+                    play_stuck = 0;
+                    play_pc = app.e.pc;
+                }
+            } else if play_started {
+                eprintln!("PLAY back at title, {} frames left", play_left);
+                play_left = 0;
+            }
+        }
         app.update(dt);
+        }
+        let (mut want_shot, mut want_thumb) = (false, false);
         for r in std::mem::take(&mut app.requests) {
             match r {
-                Request::Quit => break 'main,
+                Request::Quit => {
+                    auto_save(&mut app, &save_dir);
+                    break 'main;
+                }
+                Request::Fullscreen(on) => {
+                    let mode = if on { sdl2::video::FullscreenType::Desktop } else { sdl2::video::FullscreenType::Off };
+                    let _ = canvas.window_mut().set_fullscreen(mode);
+                    let _ = std::fs::write(save_dir.join("system.json"), app.system_json());
+                }
                 Request::SaveSystem => {
                     let _ = std::fs::write(save_dir.join("system.json"), app.system_json());
                 }
@@ -1078,34 +1389,26 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
                     if let Some(s) = app.slot_json(i) {
                         let _ = std::fs::write(save_dir.join(format!("slot{i}.json")), s);
                     }
+                    write_thumb(&app, &save_dir, i);
                     let _ = std::fs::write(save_dir.join("system.json"), app.system_json());
                 }
                 Request::TextInput { param, current } => {
                     text_util.start();
                     editing = Some((param, current));
                 }
-                Request::Screenshot => {
-                    if let Ok(px) = canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
-                        let dir = save_dir.join("ScreenShot");
-                        let _ = std::fs::create_dir_all(&dir);
-                        let path = dir.join(format!("{}.png", now_string().replace(['/', ' ', ':'], "")));
-                        if let Ok(f) = std::fs::File::create(&path) {
-                            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), ow, oh);
-                            enc.set_color(png::ColorType::Rgba);
-                            if let Ok(mut w) = enc.write_header() {
-                                let _ = w.write_image_data(&px);
-                            }
-                        }
-                    }
-                }
+                Request::Screenshot => want_shot = true,
+                Request::Thumb => want_thumb = true,
             }
         }
         // The name entry box shows what is being typed.
-        if let Some(field) = app.ui.find("InputField_Name") {
+        // Utage's name input uses the legacy uGUI field; it starts empty.
+        if let Some(field) = app.ui.find("InputField (Legacy)") {
             app.ui.nodes[field].active = editing.is_some();
             if let Some((_, cur)) = &editing {
-                let shown = if cur.is_empty() { "_".to_string() } else { format!("{cur}_") };
-                if let Some(t) = app.ui.find_in(field, "Text") {
+                // A caret that blinks about twice a second.
+                let caret = if (gfx.frame / 30) % 2 == 0 { "|" } else { "" };
+                let shown = format!("{cur}{caret}");
+                if let Some(t) = app.ui.find_in(field, "Text (Legacy)") {
                     app.ui.set_text(t, &shown);
                 }
                 if let Some(p) = app.ui.find_in(field, "Placeholder") {
@@ -1117,8 +1420,29 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
         play_audio(&mut app, &mixer, &mut sounds);
         audio::gc(&mixer);
         gfx.frame += 1;
+        link_icon(&mut app);
         let mut cx = Ctx { canvas: &mut canvas, gfx: &mut gfx, fonts: &fonts, scale, off };
         draw(&mut cx, &mut app);
+        if want_shot {
+            if let Ok(px) = canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
+                let dir = save_dir.join("ScreenShot");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("ScreenShot_{}.png", now_string().replace(['/', ':'], "").replace(' ', "_")));
+                if let Some(png) = encode_png(ow, oh, &px) {
+                    let _ = std::fs::write(&path, png);
+                }
+            }
+        }
+        if want_thumb {
+            // A small copy of this frame for the save slot.
+            if let Ok(px) = canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
+                let (mut w, mut h, mut px) = (ow, oh, px);
+                while w > 480 {
+                    (w, h, px) = halve(w, h, &px);
+                }
+                app.thumb = encode_png(w, h, &px);
+            }
+        }
         if let Some(f) = shot_to.take() {
             if let Ok(px) = canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
                 if let Ok(file) = std::fs::File::create(&f) {

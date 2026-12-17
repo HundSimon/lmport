@@ -19,10 +19,14 @@ pub const PAGES: usize = 10;
 pub enum Request {
     Quit,
     Screenshot,
+    /// Capture the frame being drawn as the save thumbnail (`App::thumb`).
+    Thumb,
     /// Show the on-screen keyboard and report with `App::text_entered`.
     TextInput { param: String, current: String },
     SaveSystem,
     SaveSlot(usize),
+    /// Desktop: switch full screen on or off.
+    Fullscreen(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +44,8 @@ enum Pending {
 }
 
 pub struct App {
+    /// Set by the frontend: desktop-only options (full screen, mouse wheel) are shown.
+    pub desktop: bool,
     pub e: Engine,
     pub ui: Ui,
     loc: HashMap<String, Vec<String>>,
@@ -48,8 +54,17 @@ pub struct App {
     prev_view: String,
     pub windows: Vec<(String, NodeId)>,
     pub message_text: Option<NodeId>,
+    /// Where the renderer's last frame of message text ended (x, baseline).
+    pub text_end: Option<(f32, f32)>,
     pub requests: Vec<Request>,
     pub slots: BTreeMap<usize, Snapshot>,
+    /// The latest captured game frame (PNG), used for the next save.
+    pub thumb: Option<Vec<u8>>,
+    /// Per-slot thumbnails (PNG) with a version for the image cache.
+    pub thumbs: HashMap<usize, (u32, Vec<u8>)>,
+    thumb_gen: u32,
+    /// A view to open on the next update, after the thumbnail capture.
+    pending_view: Option<(&'static str, bool)>,
     save_mode: bool,
     save_page: usize,
     dialog: Option<(Dialog, NodeId)>,
@@ -120,7 +135,12 @@ impl App {
             prev_view: String::new(),
             windows: Vec::new(),
             message_text: None,
+            text_end: None,
             requests: Vec::new(),
+            thumb: None,
+            thumbs: HashMap::new(),
+            thumb_gen: 0,
+            pending_view: None,
             slots: BTreeMap::new(),
             save_mode: false,
             save_page: 0,
@@ -130,6 +150,7 @@ impl App {
             gui_orig: HashMap::new(),
             hide_ui: false,
             backlog_open: false,
+            desktop: false,
             start_label: "Start".into(),
             game_id: game["project"].as_str().unwrap_or("game").to_string(),
             drag: None,
@@ -348,6 +369,19 @@ impl App {
         for (n, t) in sets {
             self.ui.set_text(n, &t);
         }
+        // Per-language sprites.
+        let lang = self.lang_name().to_string();
+        let mut stack = self.ui.roots.clone();
+        while let Some(n) = stack.pop() {
+            stack.extend(self.ui.nodes[n].children.clone());
+            if let Some(c) = self.ui.comp(n, "UguiLocalizeImage") {
+                let pick = c.data["localizeSprites"].as_array().and_then(|l| {
+                    l.iter().find(|e| e["language"].as_str() == Some(&lang)).and_then(|e| e["sprite"]["sprite"].as_str()).map(|s| format!("ui/{s}.png"))
+                });
+                self.ui.nodes[n].image = pick;
+            }
+        }
+        self.ui.layout();
         // LangCheck toggles (LL1): one per language, named Toggle_<Lang>.
         let mut stack = self.ui.roots.clone();
         let cur = self.lang_name().to_ascii_lowercase();
@@ -435,7 +469,22 @@ impl App {
         }
     }
 
+    /// Write the auto save slot (slot 0) if a game is in progress.
+    pub fn auto_save(&mut self) {
+        if self.e.running() && !self.e.replay && self.e.page_snap.is_some() {
+            self.save_to(0);
+        }
+    }
+
+    /// Pick choice `i` as a click on its button would.
+    pub fn pick_choice(&mut self, i: usize) {
+        self.clear_choices();
+        self.auto_save();
+        self.e.choose(i);
+    }
+
     pub fn to_title(&mut self) {
+        self.auto_save();
         self.e.wait = Wait::Idle;
         self.e.stop_sound();
         self.e.reset_stage();
@@ -448,6 +497,14 @@ impl App {
     // ---- per frame ----
 
     pub fn update(&mut self, dt: f32) {
+        // Wait until the frontend has captured the thumbnail frame.
+        let capturing = self.requests.iter().any(|r| matches!(r, Request::Thumb));
+        if let Some((v, save)) = if capturing { None } else { self.pending_view.take() } {
+            self.save_mode = save;
+            // Opening save/load in game refreshes the auto save.
+            self.auto_save();
+            self.open_view(v);
+        }
         self.blink = (self.blink + dt) % 1.0;
         self.title_fade = (self.title_fade - dt).max(0.0);
         if self.in_game() && self.dialog.is_none() && !self.backlog_open {
@@ -465,8 +522,8 @@ impl App {
                 }
             }
             if self.e.wait == Wait::NameInput && !self.requests.iter().any(|r| matches!(r, Request::TextInput { .. })) {
-                let cur = self.e.params.get("player_name").map(|v| v.text()).unwrap_or_default();
-                self.requests.push(Request::TextInput { param: "player_name".into(), current: cur });
+                // The field starts empty; an empty entry keeps the default name.
+                self.requests.push(Request::TextInput { param: "player_name".into(), current: String::new() });
             }
         } else if !self.in_game() {
             self.e.update(dt);
@@ -481,6 +538,20 @@ impl App {
 
     fn sync(&mut self) {
         let in_game = self.in_game();
+        // Toggle labels that change colour with their toggle (tab buttons).
+        for n in 0..self.ui.nodes.len() {
+            if self.ui.nodes[n].dead {
+                continue;
+            }
+            let Some(c) = self.ui.comp(n, "UguiToggleTextColor").cloned() else { continue };
+            let on = self.ui.ref_comp(&c.data["toggle"]).map(|(t, i)| self.ui.nodes[t].comps[i].data["m_IsOn"].as_i64().unwrap_or(0) != 0 || self.ui.nodes[t].comps[i].data["m_IsOn"].as_bool() == Some(true));
+            let Some(on) = on else { continue };
+            let col = if on { c.data["onColor"].clone() } else { c.data["offColor"].clone() };
+            if let Some((t, i)) = self.ui.ref_comp(&c.data["text"]) {
+                let key = if self.ui.nodes[t].comps[i].kind == "TextMeshProUGUI" { "m_fontColor" } else { "m_Color" };
+                self.ui.nodes[t].comps[i].data[key] = col;
+            }
+        }
         // Message windows.
         self.message_text = None;
         let windows = self.windows.clone();
@@ -507,9 +578,12 @@ impl App {
                 self.ui.nodes[fi].image = self.e.face.clone();
             }
             let waiting = self.e.wait == Wait::Page && !self.e.typing;
-            for icon in [&comp.data["iconBrPage"], &comp.data["iconWaitInput"]] {
+            // A page break shows the page icon; an input wait inside a page
+            // (PageCtrl Input) shows the wait icon.
+            let br = self.e.clear_next;
+            for (icon, on) in [(&comp.data["iconBrPage"], br), (&comp.data["iconWaitInput"], !br)] {
                 if let Some(i) = self.ui.ref_node(icon) {
-                    self.ui.nodes[i].active = waiting && self.blink < 0.6;
+                    self.ui.nodes[i].active = waiting && on;
                 }
             }
             // Window transparency setting.
@@ -712,8 +786,12 @@ impl App {
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) {
         if let Some(n) = self.ui.hit(x, y, &["ScrollRect"]) {
             self.scroll(n, dy * 60.0);
-        } else if self.in_game() && dy > 0.0 && !self.backlog_open && self.dialog.is_none() {
-            self.open_backlog();
+        } else if self.in_game() && self.e.sys.mouse_wheel && !self.backlog_open && self.dialog.is_none() {
+            if dy > 0.0 {
+                self.open_backlog();
+            } else if dy < 0.0 && self.view == "UtageUguiMainGame" && !self.hide_ui {
+                self.e.tap();
+            }
         }
     }
 
@@ -802,6 +880,7 @@ impl App {
         // Choice buttons.
         if let Some(i) = self.choice_nodes.iter().position(|&c| c == n) {
             self.clear_choices();
+            self.auto_save();
             self.e.choose(i);
             return;
         }
@@ -892,13 +971,18 @@ impl App {
                 let l = arg.as_str().unwrap_or("").to_string();
                 self.start_game(&l);
             }
-            (_, "OnTapLoad") => {
+            (_, "OnTapLoad") if !self.in_game() => {
                 self.save_mode = false;
                 self.open_view("UtageUguiSaveLoad");
             }
+            // In game: capture this frame for the thumbnail first.
+            (_, "OnTapLoad") => {
+                self.requests.push(Request::Thumb);
+                self.pending_view = Some(("UtageUguiSaveLoad", false));
+            }
             ("UtageUguiMainGame", "OnTapSave") => {
-                self.save_mode = true;
-                self.open_view("UtageUguiSaveLoad");
+                self.requests.push(Request::Thumb);
+                self.pending_view = Some(("UtageUguiSaveLoad", true));
             }
             (_, "OnTapConfig") => self.open_view("UtageUguiConfig"),
             (_, "OnTapGallery") => self.open_view("UtageUguiGallery"),
@@ -1044,6 +1128,11 @@ impl App {
             "set_MessageWindowTransparency" => sy.window_alpha = f,
             "set_IsSkipUnread" => sy.skip_unread = b,
             "set_IsStopSkipInSelection" => sy.stop_skip_choice = b,
+            "set_IsFullScreen" => {
+                sy.fullscreen = b;
+                self.requests.push(Request::Fullscreen(b));
+            }
+            "set_IsMouseWheel" => sy.mouse_wheel = b,
             "OnTapBackTitle" => {
                 if self.e.running() {
                     self.open_dialog(Dialog::BackToTitle);
@@ -1093,9 +1182,12 @@ impl App {
             }
         }
         // Desktop-only options.
-        for k in ["checkFullscreenRoot", "checkMouseWheelRoot"] {
+        for (k, t, v) in [("checkFullscreenRoot", "checkFullscreen", sy.fullscreen), ("checkMouseWheelRoot", "checkMouseWheel", sy.mouse_wheel)] {
             if let Some(r) = self.ui.ref_node(&c.data[k]) {
-                self.ui.nodes[r].active = false;
+                self.ui.nodes[r].active = self.desktop;
+            }
+            if let Some(t) = self.ui.ref_node(&c.data[t]) {
+                self.set_toggle(t, v);
             }
         }
         // Language toggles reflect the current language.
@@ -1127,7 +1219,9 @@ impl App {
             self.ui.remove(o);
         }
         self.ui.nodes[tpl].active = false;
-        let logs: Vec<(String, String)> = self.e.backlog.iter().map(|l| (l.name.clone(), l.text.clone())).collect();
+        // Newest first: the list's align group stacks from the bottom
+        // (direction 1), so the newest entry ends up at the bottom.
+        let logs: Vec<(String, String)> = self.e.backlog.iter().rev().map(|l| (l.name.clone(), l.text.clone())).collect();
         for (name, text) in logs {
             let n = self.spawn(tpl, content);
             let c = self.ui.comp(n, "AdvUguiBacklogTMP").cloned();
@@ -1165,6 +1259,15 @@ impl App {
     fn save_to(&mut self, slot: usize) {
         if let Some(mut s) = self.e.save_state() {
             s.date = String::new();
+            match &self.thumb {
+                Some(t) => {
+                    self.thumb_gen += 1;
+                    self.thumbs.insert(slot, (self.thumb_gen, t.clone()));
+                }
+                None => {
+                    self.thumbs.remove(&slot);
+                }
+            }
             self.slots.insert(slot, s);
             self.requests.push(Request::SaveSlot(slot));
             if self.view == "UtageUguiSaveLoad" {
@@ -1197,7 +1300,8 @@ impl App {
         let Some(item) = self.ui.ref_node(&g.data["itemPrefab"]) else { return };
         self.ui.clear_children(grid);
         let per = self.slots_per_page();
-        let first = self.save_page * per + 1;
+        // Slot 0 is the auto save, shown first on page 1.
+        let first = self.save_page * per;
         for slot in first..first + per {
             let n = self.spawn(item, grid);
             self.ui.nodes[n].name = format!("slot:{slot}");
@@ -1205,7 +1309,8 @@ impl App {
             if let Some(ic) = ic {
                 let snap = self.slots.get(&slot).cloned();
                 if let Some(t) = self.ui.ref_node(&ic.data["noTmp"]) {
-                    self.ui.set_text(t, &format!("{slot}"));
+                    let label = if slot == 0 { s(&ic.data["formatNoAuto"]) } else { s(&ic.data["formatNo"]).replace("{0}", &slot.to_string()) };
+                    self.ui.set_text(t, &label);
                 }
                 if let Some(t) = self.ui.ref_node(&ic.data["textTmp"]) {
                     let txt = snap.as_ref().map(|s| s.text.clone()).unwrap_or_else(|| s(&ic.data["textEmpty"]));
@@ -1216,9 +1321,13 @@ impl App {
                     self.ui.set_text(t, &d);
                 }
                 if let Some(t) = self.ui.ref_node(&ic.data["captureImage"]) {
-                    let bg = snap.as_ref().and_then(|s| s.layers.get(&self.e.bg_layer).and_then(|l| l.cur.as_ref().map(|c| c.pic.key.clone())));
+                    // The captured frame; older saves fall back to their background.
+                    let bg = match self.thumbs.get(&slot) {
+                        Some((g, _)) if snap.is_some() => Some(format!("thumb:{slot}:{g}")),
+                        _ => snap.as_ref().and_then(|s| s.layers.get(&self.e.bg_layer).and_then(|l| l.cur.as_ref().map(|c| c.pic.key.clone()))),
+                    };
+                    // Empty slots keep the prefab's (black) placeholder texture.
                     self.ui.nodes[t].image = bg;
-                    self.ui.nodes[t].active = snap.is_some();
                 }
             }
         }
@@ -1242,7 +1351,9 @@ impl App {
         while let Some(c) = cur {
             let name = self.ui.nodes[c].name.clone();
             if let Some(i) = name.strip_prefix("slot:").and_then(|x| x.parse::<usize>().ok()) {
-                if self.save_mode {
+                if self.save_mode && i == 0 {
+                    // The auto save slot is written by the game, not the player.
+                } else if self.save_mode {
                     if self.slots.contains_key(&i) {
                         self.open_dialog(Dialog::Overwrite(i));
                     } else {
@@ -1477,5 +1588,14 @@ impl App {
         if let Some(s) = self.slots.get_mut(&i) {
             s.date = date.to_string();
         }
+        if self.view == "UtageUguiSaveLoad" {
+            self.refresh_saveload();
+        }
+    }
+
+    /// A slot thumbnail read back from disk.
+    pub fn load_thumb(&mut self, i: usize, png: Vec<u8>) {
+        self.thumb_gen += 1;
+        self.thumbs.insert(i, (self.thumb_gen, png));
     }
 }

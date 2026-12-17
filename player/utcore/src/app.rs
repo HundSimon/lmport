@@ -34,7 +34,6 @@ enum Dialog {
     ExitGame,
     BackToTitle,
     Overwrite(usize),
-    LoadSlot(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -430,6 +429,7 @@ impl App {
                                 volume: 1.0,
                                 looped: true,
                                 fade_in: 0.5,
+                                fade_out: 0.2,
                             });
                         }
                     }
@@ -1062,9 +1062,8 @@ impl App {
     fn open_dialog(&mut self, d: Dialog) {
         let (name, title) = match d {
             Dialog::ExitGame => ("DialogGameExit", self.tr("QuitGame").unwrap_or_else(|| "Quit the game?".into())),
-            Dialog::BackToTitle => ("Dialog2Button", self.tr("BackTitle").unwrap_or_else(|| "Back to the title?".into())),
-            Dialog::Overwrite(_) => ("Dialog2Button", self.tr("Overwrite").unwrap_or_else(|| "Overwrite this save?".into())),
-            Dialog::LoadSlot(_) => ("Dialog2Button", self.tr("LoadConfirm").unwrap_or_else(|| "Load this save?".into())),
+            Dialog::BackToTitle => ("Dialog2Button", self.tr("UtageDialogMessageBackTitleConfirm").unwrap_or_else(|| "Back to the title?".into())),
+            Dialog::Overwrite(_) => ("Dialog2Button", self.tr("UtageDialogMessageSaveConfirm").unwrap_or_else(|| "Overwrite this save?".into())),
         };
         let Some(n) = self.ui.find(name) else {
             // No dialog in the scene: act as if confirmed.
@@ -1102,7 +1101,6 @@ impl App {
             Dialog::ExitGame => self.requests.push(Request::Quit),
             Dialog::BackToTitle => self.to_title(),
             Dialog::Overwrite(i) => self.save_to(i),
-            Dialog::LoadSlot(i) => self.load_from(i),
         }
     }
 
@@ -1357,11 +1355,7 @@ impl App {
                         self.save_to(i);
                     }
                 } else if self.slots.contains_key(&i) {
-                    if self.e.running() {
-                        self.open_dialog(Dialog::LoadSlot(i));
-                    } else {
-                        self.load_from(i);
-                    }
+                    self.load_from(i);
                 }
                 return;
             }
@@ -1382,7 +1376,7 @@ impl App {
                 return;
             }
             if let Some(file) = name.strip_prefix("sound:") {
-                self.e.audio.push(crate::AudioCmd::Play { ch: "bgm".into(), file: file.to_string(), volume: 1.0, looped: true, fade_in: 0.0 });
+                self.e.audio.push(crate::AudioCmd::Play { ch: "bgm".into(), file: file.to_string(), volume: 1.0, looped: true, fade_in: 0.0, fade_out: 0.2 });
                 return;
             }
             cur = self.ui.nodes[c].parent;

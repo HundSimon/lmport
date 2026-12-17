@@ -7,6 +7,7 @@
 //! not affiliated with Utage or its authors. The crate has no platform code.
 
 pub mod app;
+pub mod audit;
 pub mod engine;
 pub mod expr;
 pub mod scenario;

@@ -33,6 +33,8 @@ pub struct Channel {
     repeat_pos: u64,
     paused: bool,
     fade: Option<(f32, f32)>, // (gain, per-frame step)
+    rise: Option<(f32, f32)>, // fading in: (gain, per-frame step)
+    wait: u64,                // output frames of silence before it starts
     ended: bool,
 }
 
@@ -74,6 +76,8 @@ impl Channel {
             repeat_pos: 0,
             paused: false,
             fade: None,
+            rise: None,
+            wait: 0,
             ended: false,
         })
     }
@@ -120,6 +124,10 @@ impl Channel {
             ((1.0 - p).min(1.0), (1.0 + p).min(1.0))
         };
         for frame in out.chunks_mut(2) {
+            if self.wait > 0 {
+                self.wait -= 1;
+                continue;
+            }
             while (self.pos as usize + 1) * 2 >= self.buf.len() {
                 if !self.refill() {
                     self.ended = true;
@@ -138,6 +146,13 @@ impl Channel {
                     return;
                 }
                 g *= *fg;
+            }
+            if let Some((rg, rs)) = self.rise.as_mut() {
+                *rg = (*rg + *rs).min(1.0);
+                g *= *rg;
+                if *rg >= 1.0 {
+                    self.rise = None;
+                }
             }
             frame[0] += l * g * gl;
             frame[1] += r * g * gr;
@@ -196,6 +211,34 @@ pub fn play(st: &Shared, name: &str, data: Arc<Vec<u8>>, volume: f32, pan: f32, 
     }
 }
 
+/// Change the track on a channel the way Utage changes music. A track already there fades out under
+/// `<name>:out` while the new one waits for it, then starts with its own fade in. Asking for the track
+/// that is playing steadily (`same`) leaves it alone.
+pub fn change(st: &Shared, name: &str, data: Arc<Vec<u8>>, volume: f32, repeat: bool, same: bool, fade_out: f32, fade_in: f32) {
+    let Ok(mut s) = st.lock() else { return };
+    let rate = s.out_rate as f32;
+    let old = s.channels.get(name).filter(|c| !c.ended);
+    if same && old.is_some_and(|c| c.wait == 0 && c.fade.is_none() && c.rise.is_none()) {
+        return;
+    }
+    let Some(mut ch) = Channel::open(data) else { return };
+    ch.volume = volume;
+    ch.repeat = repeat;
+    if fade_in > 0.0 {
+        ch.rise = Some((0.0, 1.0 / (fade_in * rate).max(1.0)));
+    }
+    if let Some(mut old) = s.channels.remove(name).filter(|c| !c.ended) {
+        ch.wait = (fade_out * rate) as u64;
+        // One that never started is simply dropped.
+        if old.wait == 0 && fade_out > 0.0 {
+            let gain = old.fade.map_or(1.0, |f| f.0) * old.rise.take().map_or(1.0, |r| r.0);
+            old.fade = Some((gain, gain / (fade_out * rate).max(1.0)));
+            s.channels.insert(format!("{name}:out"), old);
+        }
+    }
+    s.channels.insert(name.to_string(), ch);
+}
+
 pub fn stop(st: &Shared, name: &str, fade_ms: i64) {
     if let Ok(mut s) = st.lock() {
         if name.is_empty() {
@@ -203,13 +246,25 @@ pub fn stop(st: &Shared, name: &str, fade_ms: i64) {
             return;
         }
         let rate = s.out_rate as f32;
+        // As in Utage, a fade restarts from the current level and takes the new time, including for a
+        // track already on its way out. One still waiting to start has nothing to fade.
+        let out = format!("{name}:out");
         if fade_ms > 0 {
-            if let Some(c) = s.channels.get_mut(name) {
-                let frames = (fade_ms as f32 / 1000.0 * rate).max(1.0);
-                c.fade = Some((1.0, 1.0 / frames));
+            let frames = (fade_ms as f32 / 1000.0 * rate).max(1.0);
+            let mut waiting = false;
+            for key in [name, out.as_str()] {
+                if let Some(c) = s.channels.get_mut(key) {
+                    waiting |= c.wait > 0;
+                    let gain = c.fade.map_or(1.0, |f| f.0) * c.rise.take().map_or(1.0, |r| r.0);
+                    c.fade = Some((gain, gain / frames));
+                }
+            }
+            if waiting {
+                s.channels.remove(name);
             }
         } else {
             s.channels.remove(name);
+            s.channels.remove(&out);
         }
     }
 }

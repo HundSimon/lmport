@@ -8,7 +8,8 @@
 //! Coordinates here are canvas units with y pointing down, origin top left.
 
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub type NodeId = usize;
 
@@ -126,6 +127,8 @@ pub struct Ui {
     /// inside the sprite's full rect.
     pub trims: HashMap<String, [f32; 6]>,
     pub assets: Value,
+    /// TextMeshPro font assets that matter to drawing: name -> scale and own characters.
+    pub tmp_fonts: HashMap<String, (f32, Arc<HashSet<char>>)>,
     pub width: f32,
     pub height: f32,
     next_clone: usize,
@@ -142,6 +145,11 @@ impl Ui {
             sprites: HashMap::new(),
             trims: HashMap::new(),
             assets: j["assets"].clone(),
+            tmp_fonts: j["tmp_fonts"].as_object().map_or_else(HashMap::new, |m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), (v["scale"].as_f64().unwrap_or(1.0) as f32, Arc::new(v["chars"].as_str().unwrap_or("").chars().collect()))))
+                    .collect()
+            }),
             width,
             height,
             next_clone: 0,

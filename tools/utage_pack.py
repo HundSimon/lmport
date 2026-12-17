@@ -24,6 +24,7 @@ build_android.sh turns into the APK's launcher icon.
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -166,7 +167,8 @@ def legacy_font(ui):
 
     if not os.path.exists(LATIN_SRC):
         return {}
-    used = set(chr(c) for c in range(0x20, 0x7F))
+    # Symbols can come from the string tables, not only from the labels in the scene.
+    used = set(chr(c) for c in range(0x20, 0x7F)) | set("…‥―–—‘’“”■□▲△▼▽●○◆◇★☆♪←→↑↓×÷")
     for n in ui["nodes"].values():
         for c in n["comps"]:
             if c["type"] in ("Text", "UguiNovelText") and isinstance(c.get("m_Text"), str):
@@ -180,6 +182,43 @@ def legacy_font(ui):
     buf = io.BytesIO()
     font.save(buf)
     return {"fonts/legacy.ttf": buf.getvalue()}
+
+
+# TMP's "NotoSans" (atlas only, so not extractable) is Noto Sans; its Latin letters are wider than the
+# CJK family's, so lines wrap differently without it. Set LMPORT_NOTOSANS to use another file.
+NOTO_SRC = os.environ.get("LMPORT_NOTOSANS", "/usr/share/fonts/noto/NotoSans-Regular.ttf")
+
+
+def tmp_noto_fonts(scen, ui):
+    """A Noto Sans subset under each UI font named like "...NotoSans0 SDF", if it is installed."""
+    from fontTools import subset
+    from fontTools.ttLib import TTFont
+
+    names = set()
+    used = set(chr(c) for c in range(0x20, 0x7F)) | set("…‥―—–‘’“”　")
+    for n in ui["nodes"].values():
+        for c in n["comps"]:
+            asset = c.get("m_fontAsset")
+            if isinstance(asset, dict) and re.search(r"NotoSans\d* SDF$", asset.get("font", "")):
+                names.add(asset["font"].removesuffix(" SDF").replace(" ", "").lower())
+            for key in ("m_text", "m_Text"):
+                if isinstance(c.get(key), str):
+                    used |= set(c[key])
+    if not names or not os.path.exists(NOTO_SRC):
+        return {}
+    for sheet in (scen or {}).get("sheets", {}).values():
+        for r in sheet["rows"]:
+            for cell in r[2]:
+                used |= set(cell)
+    font = TTFont(NOTO_SRC)
+    opts = subset.Options()
+    opts.hinting = False
+    sub = subset.Subsetter(opts)
+    sub.populate(text="".join(sorted(c for c in used if ord(c) >= 0x20)))
+    sub.subset(font)
+    buf = io.BytesIO()
+    font.save(buf)
+    return {f"fonts/{name}.ttf": buf.getvalue() for name in names}
 
 
 def cjk_fonts(scen, ui):
@@ -203,6 +242,10 @@ def cjk_fonts(scen, ui):
                 used["ja"] |= set(c["m_text"])
             if isinstance(c.get("m_Text"), str):
                 used["ja"] |= set(c["m_Text"])
+    # A Chinese line is drawn with the Japanese face wherever its font asset has
+    # the character (the message window's own asset is the Japanese one).
+    atlas = set("".join(v["chars"] for n, v in ui.get("tmp_fonts", {}).items() if "NotoSansJP" in n))
+    used["ja"] |= (used["sc"] | used["tc"]) & atlas
     out = {}
     for k, (face, _) in CJK_FONTS.items():
         font = TTCollection(CJK_SRC).fonts[face]  # fresh: faces share tables
@@ -263,6 +306,9 @@ def main():
         entries["ui.json"] = json.dumps(ui, ensure_ascii=False, separators=(",", ":")).encode()
         entries.update(scene.entries)
         entries.update(legacy_font(ui))
+        scen = json.loads(entries["scenario.json"])
+        entries.update(tmp_noto_fonts(scen, ui))
+        entries.update(cjk_fonts(scen, ui))
         count, size = write_pak(entries, out / "game.pak")
         print(f"{out / 'game.pak'}: {count} entries, {size / 2**20:.1f} MiB (ui only)")
         return
@@ -289,6 +335,7 @@ def main():
     entries.update(scene.fonts())
     entries.update(cjk_fonts(scen, ui))
     entries.update(legacy_font(ui))
+    entries.update(tmp_noto_fonts(scen, ui))
 
     game = {
         "engine": "utage",

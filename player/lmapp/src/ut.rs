@@ -55,7 +55,11 @@ impl Fonts {
     /// The chain for a text that names its own font: that font first.
     fn order_for(&self, font: Option<&str>, lang: &str) -> Vec<usize> {
         let mut v = self.order(lang);
-        if let Some(i) = font.and_then(|f| self.list.iter().position(|x| x.0 == f)) {
+        // A font asset may prefix the game's name: "mygame_2thsarabunnew".
+        let named = font.and_then(|f| {
+            self.list.iter().position(|x| x.0 == f).or_else(|| self.list.iter().position(|x| x.0.len() > 3 && f.ends_with(x.0.as_str())))
+        });
+        if let Some(i) = named {
             v.retain(|&j| j != i);
             v.insert(0, i);
         }
@@ -77,7 +81,7 @@ struct Gfx {
     bytes: usize,
     budget: usize,
     frame: u64,
-    glyphs: HashMap<(usize, char, u32), Option<(Texture, i32, i32, u32, u32, f32)>>,
+    glyphs: HashMap<(usize, char, u32, bool), Option<(Texture, i32, i32, u32, u32, f32)>>,
     atlases: HashMap<String, (u32, u32, Vec<u8>)>,
     /// The GPU's texture size limit (old devices: 2048).
     max_tex: u32,
@@ -144,9 +148,14 @@ impl Gfx {
     /// a "|sepia" suffix gives the sepia-toned version.
     fn image(&mut self, app: &mut App, key: &str) -> Option<&mut Img> {
         if !self.imgs.contains_key(key) {
-            let (base, tone) = match key.strip_suffix("|sepia") {
+            // "|tint:rrggbb": the colour multiplied into the picture before `linear_overlay`.
+            let (key_base, tint) = match key.split_once("|tint:") {
+                Some((b, hex)) => (b, u32::from_str_radix(hex, 16).ok()),
+                None => (key, None),
+            };
+            let (base, tone) = match key_base.strip_suffix("|sepia") {
                 Some(b) => (b, true),
-                None => (key, false),
+                None => (key_base, false),
             };
             if std::env::var("UT_DEBUG").is_ok() {
                 eprintln!("load {key}");
@@ -164,6 +173,17 @@ impl Gfx {
             };
             if tone {
                 sepia(&mut px);
+            }
+            if let Some(t) = tint {
+                let m = [(t >> 16) & 255, (t >> 8) & 255, t & 255];
+                for p in px.chunks_exact_mut(4) {
+                    for i in 0..3 {
+                        p[i] = (p[i] as u32 * m[i] / 255) as u8;
+                    }
+                }
+            }
+            if base.starts_with("ui/") {
+                linear_overlay(&mut px);
             }
             let (mut w, mut h) = (w, h);
             while w > self.max_tex || h > self.max_tex {
@@ -253,8 +273,8 @@ impl Gfx {
         }
     }
 
-    fn glyph(&mut self, fonts: &Fonts, fi: usize, ch: char, size: u32) -> Option<&mut (Texture, i32, i32, u32, u32, f32)> {
-        let key = (fi, ch, size);
+    fn glyph(&mut self, fonts: &Fonts, fi: usize, ch: char, size: u32, dark: bool) -> Option<&mut (Texture, i32, i32, u32, u32, f32)> {
+        let key = (fi, ch, size, dark);
         if !self.glyphs.contains_key(&key) {
             let (m, cov) = fonts.list[fi].1.rasterize(ch, size as f32);
             let g = if m.width == 0 || m.height == 0 {
@@ -262,7 +282,10 @@ impl Gfx {
                 let t = self.tc.create_texture_static(PixelFormatEnum::ABGR8888, 1, 1).ok()?;
                 Some((t, 0, 0, 0, 0, m.advance_width))
             } else {
-                let rgba: Vec<u8> = cov.iter().flat_map(|a| [255, 255, 255, *a]).collect();
+                // The original blends text in linear light: the soft edges make light letters
+                // (on dark) heavier and dark letters (on light) thinner than in sRGB.
+                let weight = |a: f32| if dark { 1.0 - (1.0 - a).powf(0.55) } else { a.powf(0.55) };
+                let rgba: Vec<u8> = cov.iter().flat_map(|a| [255, 255, 255, (weight(*a as f32 / 255.0) * 255.0) as u8]).collect();
                 let mut t = self.tc.create_texture_static(PixelFormatEnum::ABGR8888, m.width as u32, m.height as u32).ok()?;
                 t.update(None, &rgba, m.width * 4).ok()?;
                 t.set_blend_mode(BlendMode::Blend);
@@ -281,6 +304,10 @@ impl Gfx {
     }
 }
 
+fn is_dark(c: [f32; 4]) -> bool {
+    0.3 * c[0] + 0.6 * c[1] + 0.1 * c[2] < 0.35
+}
+
 /// Text settings of a TMP or legacy Text component.
 struct TextStyle {
     size: f32,
@@ -290,17 +317,30 @@ struct TextStyle {
     h: i32, // 0 left 1 centre 2 right
     v: i32, // 0 top 1 middle 2 bottom
     wrap: bool,
+    /// A wrapped line may break inside a Latin word, as Utage's novel text does.
+    split_words: bool,
     spacing: f32,
     bold: bool,
     /// The pack font the text asks for ("legacy" is Unity's built-in Arial).
     font: Option<String>,
     /// TMP material outline: reach outside the glyph per unit of font size, and colour.
     outline: Option<(f32, [f32; 4])>,
-    /// TMP character spacing, as a share of the font size.
+    /// Character spacing, as a share of the font size.
     cspace: f32,
     /// Baseline below the line top, and line height, per unit of size.
     asc: f32,
     lh: f32,
+    /// TextMeshPro's scale for the font, already in `size`; `<size>` tags need it too.
+    face_scale: f32,
+    /// What the text's own font asset draws itself (Japanese and Thai ones) and the
+    /// face for it; other characters come from a fallback.
+    own: Option<(std::sync::Arc<std::collections::HashSet<char>>, &'static str)>,
+    /// TextMeshPro draws anything from the Thai asset at this scale.
+    thai_scale: f32,
+    /// TextMeshPro's glyph padding per unit of size (the page cursor follows it).
+    pad: f32,
+    /// Lines that do not fit are dropped and the last one ends in "…".
+    ellipsis: bool,
 }
 
 fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
@@ -316,12 +356,17 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                 let mut spacing = fnum(&d["m_lineSpacing"]);
                 let mut face = &d["m_fontAsset"]["face"];
                 let mut mat = &d["material"];
+                let mut font = &d["m_fontAsset"];
                 // Per-language size, line spacing, font and material from the
                 // localization text setting.
                 for c2 in &node.comps {
                     if c2.kind == "UguiLocalizeTextSettingTMP" {
                         if let Some(list) = c2.data["settingList"].as_array() {
-                            if let Some(e) = list.iter().find(|e| e["language"].as_str() == Some(app.lang_name())) {
+                            // A language without an entry (Simplified Chinese; Traditional
+                            // is spelled the other way round) shows the English one, as
+                            // the running original does.
+                            let find = |l: &str| list.iter().find(|e| e["language"].as_str() == Some(l));
+                            if let Some(e) = find(app.lang_name()).or_else(|| find("English")) {
                                 let s = fnum(&e["fontSize"]);
                                 if s > 0.0 {
                                     size = s;
@@ -331,6 +376,7 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                                 }
                                 if e["font"]["face"].is_array() {
                                     face = &e["font"]["face"];
+                                    font = &e["font"];
                                 }
                                 if e["fontMaterial"].is_object() {
                                     mat = &e["fontMaterial"];
@@ -341,10 +387,20 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                 }
                 // Ascent and line height per unit of size; TMP's defaults
                 // when the font gave none.
-                let (asc, lh, point) = match face.as_array() {
-                    Some(f) if f.len() == 3 => (fnum(&f[0]), fnum(&f[1]), fnum(&f[2])),
-                    _ => (1.0, 1.26, 0.0),
+                let (asc, lh, point, face_scale) = match face.as_array() {
+                    // Packs made before the scale was stored have three values.
+                    Some(f) if f.len() >= 3 => (fnum(&f[0]), fnum(&f[1]), fnum(&f[2]), f.get(3).map_or(1.0, fnum)),
+                    _ => (1.0, 1.26, 0.0, 1.0),
                 };
+                let asset = font["font"].as_str().unwrap_or("");
+                let own = app.ui.tmp_fonts.get(asset).map(|(_, c)| (c.clone(), if asset.contains("Sarabun") { "thsarabunnew" } else { "ja" }));
+                let thai_scale = app.ui.tmp_fonts.iter().find(|(k, _)| k.contains("Sarabun")).map_or(1.0, |(_, v)| v.0);
+                // "LiberationSans SDF" -> fonts/liberationsans.*. The CJK fonts hold no
+                // Latin or punctuation: TextMeshPro takes those from Noto Sans.
+                let font = font["font"].as_str().map(|f| {
+                    let f = f.trim_end_matches(" SDF").replace(' ', "").to_lowercase();
+                    ["jp", "kr", "sc", "tc"].iter().fold(f, |f, c| f.replace(&format!("notosans{c}"), "notosans"))
+                });
                 // TMP outline: the SDF value 0.5 spans GradientScale atlas
                 // pixels; the face edge moves out by dilate/2 and the outline
                 // reaches width/2 past it.
@@ -358,19 +414,24 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                 let h = if ha & 2 != 0 { 1 } else if ha & 4 != 0 { 2 } else { 0 };
                 let v = if va & (512 | 4096) != 0 { 1 } else if va & 1024 != 0 { 2 } else { 0 };
                 return Some(TextStyle {
-                    size,
-                    min: fnum(&d["m_fontSizeMin"]).max(8.0),
+                    size: size * face_scale,
+                    min: fnum(&d["m_fontSizeMin"]).max(8.0) * face_scale,
                     auto: d["m_enableAutoSizing"].as_i64() == Some(1),
                     color: color(&d["m_fontColor"]),
                     h,
                     v,
                     wrap: d["m_enableWordWrapping"].as_i64() != Some(0) && d["m_TextWrappingMode"].as_i64() != Some(0),
+                    split_words: false,
                     spacing,
                     asc,
                     lh,
+                    face_scale,
+                    own,
+                    thai_scale,
+                    ellipsis: d["m_overflowMode"].as_i64() == Some(1),
+                    pad: outline.map_or(0.0, |(reach, _)| 2.0 * reach) + if point > 0.0 { 1.25 / point } else { 0.0 },
                     bold: d["m_fontStyle"].as_i64().unwrap_or(0) & 1 != 0,
-                    // "LiberationSans SDF" -> fonts/liberationsans.*
-                    font: d["m_fontAsset"]["font"].as_str().map(|f| f.trim_end_matches(" SDF").replace(' ', "").to_lowercase()),
+                    font,
                     cspace: fnum(&d["m_characterSpacing"]) / 100.0,
                     outline,
                 });
@@ -387,13 +448,20 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                     h: (a % 3) as i32,
                     v: (a / 3) as i32,
                     wrap: f["m_HorizontalOverflow"].as_i64() != Some(1),
+                    split_words: node.comps.iter().any(|c| c.kind == "UguiNovelTextGenerator"),
                     spacing: (fnum(&f["m_LineSpacing"]) - 1.0) * 100.0,
                     bold: f["m_FontStyle"].as_i64().unwrap_or(0) & 1 != 0,
                     font: matches!(f["m_Font"]["asset"].as_str(), Some("Font:LegacyRuntime" | "Font:Arial")).then(|| "legacy".to_string()),
                     outline: None,
-                    cspace: 0.0,
+                    // Utage adds a fixed gap between the characters of its novel text.
+                    cspace: node.comps.iter().find(|c| c.kind == "UguiNovelTextGenerator").map_or(0.0, |g| fnum(&g.data["letterSpaceSize"]) / size),
                     asc: 1.05,
                     lh: 1.3,
+                    face_scale: 1.0,
+                    own: None,
+                    thai_scale: 1.0,
+                    ellipsis: false,
+                    pad: 0.0,
                 });
             }
             _ => {}
@@ -411,11 +479,13 @@ struct Line {
 
 /// Break glyphs into lines that fit `width` (CJK breaks anywhere, Latin at spaces).
 /// `cs` is extra space after each glyph, as a share of its font size.
-fn layout_lines(fonts: &Fonts, order: &[usize], gl: &[Glyph], base: f32, width: f32, wrap: bool, cs: f32) -> Vec<Line> {
+fn layout_lines(fonts: &Fonts, order: &[usize], gl: &[Glyph], base: f32, width: f32, wrap: bool, split_words: bool, st: &TextStyle) -> Vec<Line> {
+    // Letter spacing comes from the component's size alone: not from a font
+    // asset's scale or a <size> tag.
+    let spacing = st.cspace * base / st.face_scale;
     let adv = |g: &Glyph| -> f32 {
-        let size = gsize(g, base);
-        let fi = fonts.pick(order, g.ch);
-        fonts.list[fi].1.metrics(g.ch, size).advance_width + cs * size
+        let (fi, size) = face_of(fonts, order, st, g, base);
+        fonts.list[fi].1.metrics(g.ch, size).advance_width + spacing
     };
     let mut lines = Vec::new();
     let mut start = 0;
@@ -435,8 +505,10 @@ fn layout_lines(fonts: &Fonts, order: &[usize], gl: &[Glyph], base: f32, width: 
             continue;
         }
         let a = adv(g);
-        if wrap && w + a > width && i > start {
-            let brk = match last_space {
+        // TextMeshPro does not count the spacing after the last character.
+        let tail = if st.pad > 0.0 { spacing } else { 0.0 };
+        if wrap && w + a - tail > width && i > start {
+            let brk = match last_space.filter(|_| !split_words) {
                 Some(s) if s > start && !g.ch.is_whitespace() && is_latin(g.ch) => s,
                 _ => i,
             };
@@ -457,7 +529,8 @@ fn layout_lines(fonts: &Fonts, order: &[usize], gl: &[Glyph], base: f32, width: 
             i += 1;
             continue;
         }
-        if g.ch == ' ' {
+        // TextMeshPro also breaks after a hyphen.
+        if g.ch == ' ' || (g.ch == '-' && i > start && gl[i - 1].ch != ' ') {
             last_space = Some(i + 1);
         }
         maxsize = maxsize.max(gsize(g, base));
@@ -470,6 +543,29 @@ fn layout_lines(fonts: &Fonts, order: &[usize], gl: &[Glyph], base: f32, width: 
 
 fn is_latin(c: char) -> bool {
     (c as u32) < 0x2E80 && !matches!(c as u32, 0x0E00..=0x0E7F)
+}
+
+/// The font and size a glyph is drawn with, as TextMeshPro picks them: the text's
+/// own asset first, then the fallbacks (Noto Sans, then the language's script).
+fn face_of(fonts: &Fonts, order: &[usize], st: &TextStyle, g: &Glyph, base: f32) -> (usize, f32) {
+    let size = gsize(g, base);
+    if let Some((own, face)) = &st.own {
+        if own.contains(&g.ch) {
+            if let Some(i) = fonts.list.iter().position(|x| x.0 == *face && x.1.lookup_glyph_index(g.ch) != 0) {
+                return (i, size);
+            }
+        }
+    }
+    // `base` carries the own asset's scale; a fallback glyph has its asset's.
+    let size = size / st.face_scale;
+    let noto = fonts.list.iter().position(|x| x.0.ends_with("notosans0") && !x.0.starts_with("sample"));
+    let fi = match noto {
+        // The Thai asset falls back to Noto Sans before the CJK faces.
+        Some(i) if st.face_scale != 1.0 && fonts.list[i].1.lookup_glyph_index(g.ch) != 0 => i,
+        _ => fonts.pick(order, g.ch),
+    };
+    let thai = fonts.list[fi].0.starts_with("thsarabunnew");
+    (fi, if thai { size * st.thai_scale } else { size })
 }
 
 fn gsize(g: &Glyph, base: f32) -> f32 {
@@ -516,15 +612,33 @@ impl Ctx<'_> {
     fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
         if let Some(r) = self.r(x, y, w, h) {
             self.canvas.set_blend_mode(BlendMode::Blend);
-            self.canvas.set_draw_color(Color::RGBA((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (linear_alpha(c) * 255.0) as u8));
+            let [red, green, blue, alpha] = flat_blend(c);
+            self.canvas.set_draw_color(Color::RGBA(red, green, blue, alpha));
             let _ = self.canvas.fill_rect(r);
         }
     }
 
     fn blit(&mut self, app: &mut App, key: &str, src: Option<SRect>, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) {
         let Some(dst) = self.r(x, y, w, h) else { return };
+        // The plain white sprite is a flat colour, alpha included.
+        if key.starts_with("ui/white#") {
+            let [r, g, b, a] = flat_blend(tint);
+            if let Some(img) = self.gfx.image(app, key) {
+                img.tex.set_color_mod(r, g, b);
+                img.tex.set_alpha_mod(a);
+                let _ = self.canvas.copy(&img.tex, src, dst);
+            }
+            return;
+        }
+        // A tinted UI picture is corrected for blending as the colour it will have.
+        let rgb = [tint[0], tint[1], tint[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
+        let baked = (key.starts_with("ui/") && rgb != [255; 3]).then(|| format!("{key}|tint:{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
+        let (key, rgb) = match &baked {
+            Some(k) => (k.as_str(), [255; 3]),
+            None => (key, rgb),
+        };
         if let Some(img) = self.gfx.image(app, key) {
-            img.tex.set_color_mod((tint[0] * 255.0) as u8, (tint[1] * 255.0) as u8, (tint[2] * 255.0) as u8);
+            img.tex.set_color_mod(rgb[0], rgb[1], rgb[2]);
             img.tex.set_alpha_mod((linear_alpha(tint) * 255.0) as u8);
             let _ = self.canvas.copy(&img.tex, src, dst);
         }
@@ -565,6 +679,17 @@ impl Ctx<'_> {
             return None;
         }
         let mut end = None;
+        // Absolute sizes in the text are drawn at the font's scale.
+        let scaled: Vec<Glyph>;
+        let gl = if st.face_scale == 1.0 {
+            gl
+        } else {
+            scaled = gl.iter().cloned().map(|mut g| {
+                g.style.size = g.style.size.map(|v| if v > 0.0 { v * st.face_scale } else { v });
+                g
+            }).collect();
+            &scaled
+        };
         let order = self.fonts.order_for(st.font.as_deref(), app.lang_name());
         let mut size = st.size;
         let line_gap = |s: f32| s * (st.lh + st.spacing / 100.0);
@@ -573,7 +698,7 @@ impl Ctx<'_> {
             let n = lines.len();
             lines.iter().enumerate().map(|(i, l)| if i + 1 == n { l.size * st.lh } else { line_gap(l.size) }).sum()
         };
-        let mut lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap, st.cspace);
+        let mut lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap, st.split_words, st);
         if st.auto {
             while size > st.min {
                 let total = block(&lines);
@@ -582,8 +707,29 @@ impl Ctx<'_> {
                     break;
                 }
                 size = (size - 2.0).max(st.min);
-                lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap, st.cspace);
+                lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap, st.split_words, st);
             }
+        }
+        let cut: Vec<Glyph>;
+        let mut gl = gl;
+        if st.ellipsis && lines.len() > 1 && block(&lines) > r.h + 1.0 {
+            let fit = (1..lines.len()).rev().find(|&n| block(&lines[..n]) <= r.h + 1.0).unwrap_or(1);
+            let mut end = lines[fit - 1].end;
+            loop {
+                let mut t: Vec<Glyph> = gl[..end].to_vec();
+                while t.last().is_some_and(|g| g.ch == '\n') {
+                    t.pop();
+                }
+                let style = t.last().map_or(gl[0].style, |g| g.style);
+                t.push(Glyph { ch: '…', style });
+                lines = layout_lines(self.fonts, &order, &t, size, r.w, st.wrap, st.split_words, st);
+                if lines.len() <= fit || end == 0 {
+                    cut = t;
+                    break;
+                }
+                end -= 1;
+            }
+            gl = &cut;
         }
         let total = block(&lines);
         let mut y = r.y + match st.v {
@@ -606,21 +752,23 @@ impl Ctx<'_> {
                     break 'lines;
                 }
                 let g = &gl[i];
-                let gs = if g.style.size.is_some() { gsize(g, size) } else { size };
+                let (fi, gs) = face_of(self.fonts, &order, st, g, size);
                 let px = (gs * self.scale).round().max(4.0) as u32;
-                let fi = self.fonts.pick(&order, g.ch);
                 let c = g.style.color.map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0]).unwrap_or(st.color);
                 let bold = st.bold || g.style.bold;
                 let scale = self.scale;
                 let (ox, oy) = self.off;
-                if let Some((_, xmin, ymin, w, h, adv)) = self.gfx.glyph(self.fonts, fi, g.ch, px) {
+                if let Some((_, xmin, ymin, w, h, adv)) = self.gfx.glyph(self.fonts, fi, g.ch, px, is_dark(c)) {
                     if *w > 0 {
                         let gx = (ox + x * scale).round() as i32 + *xmin;
                         let gy = (oy + base_y * scale).round() as i32 - *ymin - *h as i32;
                         placed.push((fi, g.ch, px, gx, gy, c, bold));
                     }
-                    x += *adv / scale + st.cspace * gs;
-                    end = Some((x, base_y));
+                    // TextMeshPro puts the page cursor at the drawn glyph's right
+                    // edge, not after its advance (narrow "」").
+                    let edge = (st.pad > 0.0 && *w > 0).then(|| x + (*xmin + *w as i32) as f32 / scale + st.pad * gs);
+                    x += *adv / scale + st.cspace * size / st.face_scale;
+                    end = Some((edge.unwrap_or(x), base_y));
                 }
             }
             y += lh;
@@ -632,7 +780,7 @@ impl Ctx<'_> {
                 let steps = if r > 2.5 { 16 } else { 8 };
                 let rings: &[f32] = if r > 1.5 { &[1.0, 0.5] } else { &[1.0] };
                 for &(fi, ch, px, gx, gy, c, _) in &placed {
-                    if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px) {
+                    if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px, is_dark(c)) {
                         tex.set_color_mod((oc[0] * 255.0) as u8, (oc[1] * 255.0) as u8, (oc[2] * 255.0) as u8);
                         tex.set_alpha_mod((oc[3] * c[3] * alpha * 255.0) as u8);
                         for &k in rings {
@@ -647,7 +795,7 @@ impl Ctx<'_> {
             }
         }
         for (fi, ch, px, gx, gy, c, bold) in placed {
-            if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px) {
+            if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px, is_dark(c)) {
                 tex.set_color_mod((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
                 tex.set_alpha_mod((c[3] * alpha * 255.0) as u8);
                 let _ = self.canvas.copy(tex, None, SRect::new(gx, gy, *w, *h));
@@ -671,6 +819,56 @@ fn linear_alpha(c: [f32; 4]) -> f32 {
         return a;
     }
     1.0 - (1.0 - a).powf(1.0 / 2.2)
+}
+
+/// The sRGB colour and alpha that draw a flat translucent colour as the original's linear-light
+/// blend would.
+fn flat_blend(c: [f32; 4]) -> [u8; 4] {
+    let mut px = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    if c[0].max(c[1]).max(c[2]) <= 0.01 {
+        px[3] = (linear_alpha(c) * 255.0).round() as u8;
+    } else {
+        linear_overlay(&mut px);
+    }
+    px
+}
+
+/// Rewrite the translucent pixels of a UI picture (RGBA) so that an sRGB blend comes close to the
+/// linear-light blend the original does. The exact result depends on what is underneath, so each
+/// pixel gets the colour and alpha that fit it best over a spread of backgrounds.
+fn linear_overlay(px: &mut [u8]) {
+    const UNDER: [f32; 4] = [32.0, 96.0, 160.0, 224.0];
+    const MEAN: f32 = 128.0;
+    // (mean result, slope against the background) for a source value and alpha.
+    static TABLE: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let lin = |v: f32| (v / 255.0).powf(2.2);
+        let mut t = Vec::with_capacity(256 * 256);
+        for a in 0..256 {
+            let a = a as f32 / 255.0;
+            for c in 0..256 {
+                let out = UNDER.map(|b| 255.0 * (a * lin(c as f32) + (1.0 - a) * lin(b)).powf(1.0 / 2.2));
+                let mean = out.iter().sum::<f32>() / 4.0;
+                let num: f32 = UNDER.iter().zip(out).map(|(b, o)| (b - MEAN) * (o - mean)).sum();
+                let den: f32 = UNDER.iter().map(|b| (b - MEAN) * (b - MEAN)).sum();
+                t.push((mean, num / den));
+            }
+        }
+        t
+    });
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as usize;
+        if a == 0 || a == 255 {
+            continue;
+        }
+        let row = &table[a * 256..a * 256 + 256];
+        let slope = (row[p[0] as usize].1 + row[p[1] as usize].1 + row[p[2] as usize].1) / 3.0;
+        let alpha = (1.0 - slope).clamp(1.0 / 255.0, 1.0);
+        for i in 0..3 {
+            p[i] = ((row[p[i] as usize].0 - (1.0 - alpha) * MEAN) / alpha).clamp(0.0, 255.0) as u8;
+        }
+        p[3] = (alpha * 255.0).round() as u8;
+    }
 }
 
 fn node_tint(app: &App, n: NodeId) -> [f32; 4] {
@@ -915,19 +1113,16 @@ fn draw(cx: &mut Ctx, app: &mut App) {
     cx.canvas.set_draw_color(Color::RGB(0, 0, 0));
     cx.canvas.set_clip_rect(None);
     cx.canvas.clear();
-    let shake = if app.e.shake > 0.0 {
-        let t = app.e.shake * 60.0;
-        ((t * 1.7).sin() * 20.0, (t * 2.3).cos() * 12.0)
-    } else {
-        (0.0, 0.0)
-    };
+    // Both of the original's cameras shake, so the UI moves with the stage.
+    let shake = app.e.shake_offset();
+    cx.off = (cx.off.0 + shake.0 * cx.scale, cx.off.1 + shake.1 * cx.scale);
     let list = canvases(app);
     let mut stage_done = false;
     for (_, _, root) in &list {
         let is_bg = app.ui.nodes[*root].name.contains("BackGround");
         if !is_bg && !stage_done {
             if app.in_game() || app.e.running() {
-                draw_stage(cx, app, shake);
+                draw_stage(cx, app, (0.0, 0.0));
             }
             stage_done = true;
         }
@@ -967,15 +1162,16 @@ fn open_pak(path: Option<&str>) -> Result<lmcore::Pak, String> {
     }
 }
 
-fn play_audio(app: &mut App, mixer: &audio::Shared, cache: &mut HashMap<String, Arc<Vec<u8>>>) {
+/// `bgm_file` is the track last put on the music channel.
+fn play_audio(app: &mut App, mixer: &audio::Shared, cache: &mut HashMap<String, Arc<Vec<u8>>>, bgm_file: &mut String) {
     let sy = app.e.sys.clone();
     let cmds: Vec<AudioCmd> = app.e.audio.drain(..).collect();
     for c in cmds {
         match c {
-            AudioCmd::Play { ch, file, volume, looped, .. } => {
+            AudioCmd::Play { ch, file, volume, looped, fade_in, fade_out } => {
                 // UT_AUDIO_LOG=1 traces playback for tests.
                 if std::env::var_os("UT_AUDIO_LOG").is_some() {
-                    eprintln!("AUDIO play {ch} {file} loop={looped}");
+                    eprintln!("AUDIO play {ch} {file} loop={looped} fade_out={fade_out} fade_in={fade_in}");
                 }
                 let data = match cache.get(&file) {
                     Some(d) => d.clone(),
@@ -999,7 +1195,14 @@ fn play_audio(app: &mut App, mixer: &audio::Shared, cache: &mut HashMap<String, 
                 };
                 // SE may overlap: give each one its own channel name.
                 let name = if ch == "se" { format!("se:{file}") } else { ch.clone() };
-                audio::play(mixer, &name, data, volume * chv * sy.master * 2.0, 0.0, looped, 0);
+                let volume = volume * chv * sy.master * 2.0;
+                if ch == "bgm" {
+                    let same = *bgm_file == file;
+                    audio::change(mixer, &name, data, volume, looped, same, fade_out, fade_in);
+                    bgm_file.clone_from(&file);
+                } else {
+                    audio::play(mixer, &name, data, volume, 0.0, looped, 0);
+                }
                 if ch == "bgm" {
                     if let Ok(mut m) = mixer.lock() {
                         m.channels.retain(|k, _| !k.starts_with("bgmvol"));
@@ -1159,6 +1362,7 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
     };
     let mut gfx = Gfx { tc, imgs: HashMap::new(), bytes: 0, budget, frame: 0, glyphs: HashMap::new(), atlases: HashMap::new(), max_tex };
     let mut sounds: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+    let mut bgm_file = String::new();
     let mut events = sdl.event_pump()?;
     let timer = sdl.timer()?;
     let mut last = timer.ticks64();
@@ -1348,6 +1552,34 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
                         // "rev": prefer the last unseen choice, for the other branches.
                         play_rev = mode.first() == Some(&"rev");
                     }
+                    // Start a label and run to its n-th stop (page or choice, counted as `uttrace`
+                    // does), taking the given choices on the way. For screenshot comparisons.
+                    ["goto", label, n, picks @ ..] => {
+                        let mut picks = picks.iter().map(|p| p.parse::<usize>().unwrap_or(0));
+                        app.start_game(label);
+                        let (n, mut seen) = (n.parse().unwrap_or(1), 0usize);
+                        for _ in 0..500_000 {
+                            app.update(0.05);
+                            match app.e.wait {
+                                Wait::Page if app.e.typing => app.e.tap(),
+                                Wait::Page => {
+                                    seen += 1;
+                                    if seen >= n {
+                                        break;
+                                    }
+                                    app.e.tap();
+                                }
+                                Wait::Choice => {
+                                    seen += 1;
+                                    let Some(i) = picks.next().filter(|_| seen < n) else { break };
+                                    app.pick_choice(i);
+                                }
+                                Wait::Idle => break,
+                                _ => {}
+                            }
+                        }
+                        eprintln!("GOTO stopped at {seen}");
+                    }
                     ["shot", f] => shot_to = Some(f.to_string()),
                     ["dump"] => {
                         let st = app.e.stage();
@@ -1474,7 +1706,7 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
                 app.ui.layout();
             }
         }
-        play_audio(&mut app, &mixer, &mut sounds);
+        play_audio(&mut app, &mixer, &mut sounds, &mut bgm_file);
         audio::gc(&mixer);
         gfx.frame += 1;
         link_icon(&mut app);

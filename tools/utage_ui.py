@@ -115,6 +115,12 @@ class Scene:
             return {"comp": self.oid(o)}
         if t == "MonoBehaviour" and name.endswith(" SDF"):
             face = self.font_face(o)
+            # The game swaps TextMeshPro's fallback lists by language, so the player
+            # only needs to know which characters the Japanese and Thai assets
+            # draw themselves, and their scale.
+            if face and (face[3] != 1 or "NotoSansJP" in name) and name not in self.tmp_fonts:
+                chars = sorted(c["m_Unicode"] for c in o.read_typetree()["m_CharacterTable"])
+                self.tmp_fonts[name] = {"scale": face[3], "chars": "".join(map(chr, chars))}
             return {"font": name, "face": face} if face else {"font": name}
         if t == "Material":
             return self.material(o, name)
@@ -203,11 +209,12 @@ class Scene:
         return out
 
     def font_face(self, fo):
-        """Ascent and line height per unit of font size, and the point size."""
+        """Ascent and line height per unit of font size, the point size, and the scale TextMeshPro
+        draws this font at (1.5 for the Thai one)."""
         try:
             fi = fo.read_typetree()["m_FaceInfo"]
             pt = fi["m_PointSize"]
-            return [round(fi["m_AscentLine"] / pt, 4), round(fi["m_LineHeight"] / pt, 4), pt]
+            return [round(fi["m_AscentLine"] / pt, 4), round(fi["m_LineHeight"] / pt, 4), pt, fi.get("m_Scale") or 1.0]
         except Exception:
             return None
 
@@ -247,6 +254,7 @@ class Scene:
         self.queue = [o for o in self.env.objects
                       if os.path.basename(o.assets_file.name) == "level0" and o.type.name == "GameObject"]
         self.assets = {}
+        self.tmp_fonts = {}
         while self.queue:
             o = self.queue.pop()
             i = self.oid(o)
@@ -257,7 +265,8 @@ class Scene:
             nodes[i] = n
             if top:
                 (roots if os.path.basename(o.assets_file.name) == "level0" else prefabs).append(i)
-        return {"root": roots, "prefabs": prefabs, "nodes": nodes, "sprites": self.sprites, "assets": self.assets}
+        return {"root": roots, "prefabs": prefabs, "nodes": nodes, "sprites": self.sprites,
+                "assets": self.assets, "tmp_fonts": self.tmp_fonts}
 
     def fonts(self):
         """Embedded font files, plus the UI's string tables (TSV text assets)."""

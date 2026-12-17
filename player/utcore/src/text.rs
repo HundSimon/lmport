@@ -144,7 +144,7 @@ fn apply_tag(tag: &str, stack: &mut Vec<Style>) -> bool {
             }
         }
         "b" => s.bold = true,
-        "speed" => s.speed = val.parse::<f32>().ok().map(|v| if v > 0.0 { 1.0 / v } else { 0.0 }),
+        "speed" => s.speed = val.parse::<f32>().ok().filter(|v| *v >= 0.0),
         "i" | "u" | "s" | "ruby" => {}
         _ => return false,
     }

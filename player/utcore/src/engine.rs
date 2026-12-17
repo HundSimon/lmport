@@ -28,8 +28,9 @@ impl Res for lmcore::Pak {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioCmd {
-    /// Play on a channel ("bgm", "se", "ambience", "voice"); loops if `looped`.
-    Play { ch: String, file: String, volume: f32, looped: bool, fade_in: f32 },
+    /// Play on a channel ("bgm", "se", "ambience", "voice"); loops if `looped`. Music that is playing
+    /// fades out over `fade_out` seconds before the new track starts.
+    Play { ch: String, file: String, volume: f32, looped: bool, fade_in: f32, fade_out: f32 },
     Stop { ch: String, fade: f32 },
 }
 
@@ -82,6 +83,8 @@ pub enum Wait {
     Time(f32),
     /// A message page is shown; waiting for a tap.
     Page,
+    /// A `Next` row is typing out; the script goes on by itself once it has.
+    Typing,
     Choice,
     Fade,
     NameInput,
@@ -231,6 +234,10 @@ pub struct Engine {
     pub shown: f32,
     pub typing: bool,
     pub(crate) clear_next: bool,
+    /// The rows behind the page text and behind the speaker's name, so both can be
+    /// re-read when the language changes.
+    page_rows: Vec<Row>,
+    speaker_row: Option<Row>,
     /// The window was changed or hidden since the last text: show it empty-less (hidden).
     pub stale: bool,
     pub choices: Vec<Choice>,
@@ -252,10 +259,15 @@ pub struct Engine {
     dice: HashMap<String, serde_json::Value>,
     pub sizes: HashMap<String, (f32, f32)>,
     pub unknown: BTreeSet<String>,
+    /// When set, every executed row is appended as (index, line, command); for tracing.
+    pub trace_rows: Option<Vec<(usize, u32, String)>>,
     pub max_log: usize,
 }
 
 const SECS_PER_CHAR_MAX: f32 = 0.1;
+/// How long a Shake lasts and how far it throws the picture (screen pixels).
+pub const SHAKE_SECS: f32 = 1.0;
+pub const SHAKE_PIXELS: f32 = 30.0;
 
 impl Engine {
     pub fn new(mut res: Box<dyn Res>) -> Result<Engine, String> {
@@ -313,6 +325,8 @@ impl Engine {
             shown: 0.0,
             typing: false,
             clear_next: true,
+            page_rows: Vec::new(),
+            speaker_row: None,
             stale: true,
             choices: Vec::new(),
             if_stack: Vec::new(),
@@ -332,6 +346,7 @@ impl Engine {
             dice: HashMap::new(),
             sizes: HashMap::new(),
             unknown: BTreeSet::new(),
+            trace_rows: None,
             max_log: 100,
         };
         e.reset_params();
@@ -359,7 +374,29 @@ impl Engine {
             self.lang = i;
             self.sys.lang = crate::scenario::LANGS[i].to_string();
             self.params.insert("paramLanguage".into(), Val::Str(self.sys.lang.clone()));
+            self.remake_page();
         }
+    }
+
+    /// Re-read the page and speaker on screen in the current language. The backlog
+    /// and choices keep the text they were made with, as in the original.
+    fn remake_page(&mut self) {
+        if let Some(row) = self.speaker_row.clone() {
+            self.speak(&row);
+        }
+        if self.page_rows.is_empty() {
+            return;
+        }
+        let all = self.shown as usize >= self.glyphs.len();
+        self.glyphs.clear();
+        for row in &self.page_rows {
+            self.glyphs.extend(text::parse(row.text_in(self.lang), &self.params));
+            if row.page.eq_ignore_ascii_case("br") {
+                self.glyphs.push(Glyph { ch: '\n', style: Default::default() });
+            }
+        }
+        let len = self.glyphs.len() as f32;
+        self.shown = if all { len } else { self.shown.min(len) };
     }
 
     // ---- resources ----
@@ -452,6 +489,8 @@ impl Engine {
     pub fn reset_stage(&mut self) {
         self.layers.clear();
         self.glyphs.clear();
+        self.page_rows.clear();
+        self.speaker_row = None;
         self.name.clear();
         self.face = None;
         self.choices.clear();
@@ -488,6 +527,23 @@ impl Engine {
             }
         }
         self.if_stack.clear();
+    }
+
+    /// Offset of the screen while a Shake runs: random per 1/60 s, fading out linearly.
+    pub fn shake_offset(&self) -> (f32, f32) {
+        if self.shake <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let k = ((SHAKE_SECS - self.shake) * 60.0).max(0.0) as u64;
+        let noise = |i: u64| {
+            let mut z = (k * 2 + i).wrapping_add(0x9E3779B97F4A7C15).wrapping_mul(0xBF58476D1CE4E5B9);
+            z ^= z >> 31;
+            z = z.wrapping_mul(0x94D049BB133111EB);
+            z ^= z >> 29;
+            (z >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+        };
+        let a = SHAKE_PIXELS * (self.shake / SHAKE_SECS);
+        (noise(0) * a, noise(1) * a)
     }
 
     pub fn running(&self) -> bool {
@@ -532,19 +588,16 @@ impl Engine {
                 let t = t - dt_eff;
                 self.wait = if t <= 0.0 { Wait::None } else { Wait::Time(t) };
             }
-            Wait::Page => {
+            Wait::Page | Wait::Typing => {
                 if self.typing {
-                    let speed = self.char_secs();
-                    if fast || speed <= 0.0 {
-                        self.shown = self.glyphs.len() as f32;
-                    } else {
-                        self.shown += dt / speed;
-                    }
+                    self.type_text(dt, fast);
                     if self.shown >= self.glyphs.len() as f32 {
                         self.shown = self.glyphs.len() as f32;
                         self.typing = false;
                         self.auto_t = 0.0;
                     }
+                } else if self.wait == Wait::Typing {
+                    self.wait = Wait::None;
                 } else if fast {
                     self.end_page();
                 } else if self.auto {
@@ -570,6 +623,24 @@ impl Engine {
         true
     }
 
+    /// Reveal more of the page. A <speed> tag gives its characters' seconds each, which neither the
+    /// speed setting nor skipping changes (the original's `EnableSkipSpeedTag` is off).
+    fn type_text(&mut self, dt: f32, fast: bool) {
+        let normal = if fast { 0.0 } else { self.char_secs() };
+        let mut left = dt;
+        while (self.shown as usize) < self.glyphs.len() {
+            let i = self.shown as usize;
+            let secs = self.glyphs[i].style.speed.unwrap_or(normal);
+            let need = ((i + 1) as f32 - self.shown) * secs;
+            if need > left {
+                self.shown += left / secs;
+                return;
+            }
+            left -= need;
+            self.shown = (i + 1) as f32;
+        }
+    }
+
     fn char_secs(&self) -> f32 {
         SECS_PER_CHAR_MAX * (1.0 - self.sys.msg_speed)
     }
@@ -584,11 +655,14 @@ impl Engine {
             self.skip = false;
             return;
         }
-        if self.wait == Wait::Page {
+        if matches!(self.wait, Wait::Page | Wait::Typing) {
             if self.typing && (self.shown as usize) < self.glyphs.len() {
-                self.shown = self.glyphs.len() as f32;
-                self.typing = false;
-            } else {
+                // A tap finishes the line, except inside <speed> text.
+                if self.glyphs[self.shown as usize].style.speed.is_none() {
+                    self.shown = self.glyphs.len() as f32;
+                    self.typing = false;
+                }
+            } else if self.wait == Wait::Page {
                 self.end_page();
             }
         }
@@ -636,6 +710,8 @@ impl Engine {
             return;
         };
         let cmd = row.cmd.as_str();
+        crate::audit::note(|| format!("run {}", crate::audit::cmd_key(cmd)));
+        crate::audit::note(|| format!("row {}", self.pc));
         // Conditional blocks.
         match cmd {
             "If" => {
@@ -675,14 +751,27 @@ impl Engine {
             self.pc += 1;
             return;
         }
+        if let Some(t) = &mut self.trace_rows {
+            t.push((self.pc, row.line, row.cmd.clone()));
+        }
         // Pending choices are shown before the next non-choice row.
         if !self.choices.is_empty() && cmd != "Selection" {
+            // The original empties the message window (name, icon, text) when choices appear.
+            self.name.clear();
+            self.face = None;
+            self.glyphs.clear();
+            self.page_rows.clear();
+            self.speaker_row = None;
+            self.shown = 0.0;
+            self.typing = false;
+            // What follows is a new page, so a save made there reloads after the choice.
+            self.clear_next = true;
             self.wait = Wait::Choice;
             return;
         }
         self.pc += 1;
         let fade = row.argf(6).unwrap_or(0.0);
-        let nowait = row.wait.eq_ignore_ascii_case("NoWait") || row.page.eq_ignore_ascii_case("NoWait");
+        let nowait = row.wait.eq_ignore_ascii_case("NoWait");
         match cmd {
             "" | "Character" | "Text" => self.text_row(&row),
             c if c.starts_with('*') => {
@@ -748,8 +837,9 @@ impl Engine {
                 let label = row.arg(1).to_string();
                 if let Some((file, vol, _)) = self.sound(&label) {
                     let looped = !row.arg(2).eq_ignore_ascii_case("FALSE");
-                    let fi = row.argf(5).unwrap_or(0.0);
-                    self.audio.push(AudioCmd::Play { ch: "bgm".into(), file: file.clone(), volume: vol, looped, fade_in: fi });
+                    // As Utage reads them: Arg5 fades the old track out (0.2 s if empty), Arg6 fades in.
+                    let (fade_in, fade_out) = (row.argf(6).unwrap_or(0.0), row.argf(5).unwrap_or(0.2));
+                    self.audio.push(AudioCmd::Play { ch: "bgm".into(), file: file.clone(), volume: vol, looped, fade_in, fade_out });
                     self.bgm = Some((file, vol));
                 } else {
                     self.unknown.insert(format!("sound {label}"));
@@ -767,7 +857,7 @@ impl Engine {
                 if let Some((file, vol, _)) = self.sound(&label) {
                     let ch = cmd.to_ascii_lowercase();
                     let looped = cmd == "Ambience" && !row.arg(2).eq_ignore_ascii_case("FALSE");
-                    self.audio.push(AudioCmd::Play { ch, file, volume: vol, looped, fade_in: 0.0 });
+                    self.audio.push(AudioCmd::Play { ch, file, volume: vol, looped, fade_in: 0.0, fade_out: 0.0 });
                 } else {
                     self.unknown.insert(format!("sound {label}"));
                 }
@@ -842,7 +932,16 @@ impl Engine {
                     self.gui.remove(n);
                 }
             }
-            "Shake" => self.shake = 0.5,
+            // Utage's Shake runs one second and moves x, y by up to 30 pixels, fading
+            // out. The games put numbers in Arg2, which Shake does not read.
+            "Shake" => {
+                self.shake = SHAKE_SECS;
+                // A tween's wait type comes from WaitType or Arg6, so the scripts'
+                // "NoWait" in PageCtrl does nothing and the shake is waited out.
+                if !nowait && !row.arg(6).eq_ignore_ascii_case("NoWait") {
+                    self.wait = Wait::Time(SHAKE_SECS);
+                }
+            }
             "ImageEffect" => {
                 if row.arg(2).eq_ignore_ascii_case("Sepia") {
                     self.sepia = true;
@@ -945,36 +1044,46 @@ impl Engine {
         }
     }
 
+    /// Name and face icon of a row's speaker: a Character row, or a name in Arg1
+    /// of a text row.
+    fn speak(&mut self, row: &Row) {
+        let who = row.arg(1).to_string();
+        let mut pattern = row.arg(2).to_string();
+        let mut char_name = who.clone();
+        if let Some(rest) = pattern.strip_prefix("<Character=") {
+            if let Some((c, p)) = rest.split_once('>') {
+                char_name = c.to_string();
+                pattern = p.to_string();
+            }
+        }
+        if let Some(def) = self.scen.char_pattern(&char_name, &pattern).cloned() {
+            let shown = if who != char_name || def.name_text.is_empty() { who.clone() } else { def.name_text.clone() };
+            // Parameters are filled in first, then the result is localized
+            // (the Localize sheet maps the default player name per language).
+            let name = text::subst_params(self.scen.loc(&shown, self.lang), &self.params);
+            let name = self.scen.loc(&name, self.lang).to_string();
+            self.name = text::plain(&text::parse(&name, &self.params));
+            self.face = if def.icon_file.is_empty() {
+                None
+            } else {
+                self.picture(&def.icon_file, &def.icon_sub, "Dicing", &["texture/character/", "texture/"])
+            };
+        } else {
+            let name = text::subst_params(self.scen.loc(&who, self.lang), &self.params);
+            self.name = self.scen.loc(&name, self.lang).to_string();
+            self.face = None;
+        }
+    }
+
     fn text_row(&mut self, row: &Row) {
         let raw = row.text_in(self.lang).to_string();
-        // Speaker: a Character row, or a name in Arg1 of a text row.
-        let who = row.arg(1).to_string();
-        if !who.is_empty() {
-            let mut pattern = row.arg(2).to_string();
-            let mut char_name = who.clone();
-            if let Some(rest) = pattern.strip_prefix("<Character=") {
-                if let Some((c, p)) = rest.split_once('>') {
-                    char_name = c.to_string();
-                    pattern = p.to_string();
-                }
-            }
-            if let Some(def) = self.scen.char_pattern(&char_name, &pattern).cloned() {
-                let shown = if who != char_name || def.name_text.is_empty() { who.clone() } else { def.name_text.clone() };
-                let name = text::subst_params(self.scen.loc(&shown, self.lang), &self.params);
-                self.name = text::plain(&text::parse(&name, &self.params));
-                self.face = if def.icon_file.is_empty() {
-                    None
-                } else {
-                    self.picture(&def.icon_file, &def.icon_sub, "Dicing", &["texture/character/", "texture/"])
-                };
-            } else {
-                let name = text::subst_params(self.scen.loc(&who, self.lang), &self.params);
-                self.name = name;
-                self.face = None;
-            }
+        if !row.arg(1).is_empty() {
+            self.speak(row);
+            self.speaker_row = Some(row.clone());
         } else if row.cmd.is_empty() && !raw.is_empty() {
             self.name.clear();
             self.face = None;
+            self.speaker_row = None;
         }
         if raw.is_empty() {
             if row.page.eq_ignore_ascii_case("Next") {
@@ -984,9 +1093,11 @@ impl Engine {
         }
         if self.clear_next {
             self.glyphs.clear();
+            self.page_rows.clear();
             self.shown = 0.0;
             self.page_snap = Some(self.snapshot(self.pc - 1));
         }
+        self.page_rows.push(row.clone());
         let g = text::parse(&raw, &self.params);
         let start = self.glyphs.len();
         self.glyphs.extend(g);
@@ -1017,8 +1128,7 @@ impl Engine {
             }
             "next" => {
                 self.clear_next = true;
-                self.shown = self.glyphs.len() as f32;
-                self.typing = false;
+                self.wait = Wait::Typing;
             }
             _ => {
                 self.clear_next = true;
@@ -1088,7 +1198,7 @@ impl Engine {
             menu_on: self.menu_on,
             gui: self.gui.clone(),
             sepia: self.sepia,
-            text: text::plain(&self.glyphs).chars().take(60).collect(),
+            text: text::plain(&self.glyphs),
             name: self.name.clone(),
             date: String::new(),
             sheet: self.scen.rows.get(row).map(|r| r.sheet.clone()).unwrap_or_default(),
@@ -1098,8 +1208,15 @@ impl Engine {
     /// The state to save now: the start of the current page.
     pub fn save_state(&self) -> Option<Snapshot> {
         let mut s = self.page_snap.clone()?;
-        s.text = text::plain(&self.glyphs).chars().take(60).collect();
-        s.name = self.name.clone();
+        let mut preview = (self.name.clone(), text::plain(&self.glyphs));
+        // The window is empty on a choice screen; the slot shows the line before it.
+        if preview.1.is_empty() {
+            if let Some(last) = self.backlog.back() {
+                preview = (last.name.clone(), last.text.clone());
+            }
+        }
+        s.text = preview.1;
+        s.name = preview.0;
         Some(s)
     }
 
@@ -1120,7 +1237,7 @@ impl Engine {
         self.sepia = s.sepia;
         self.stop_sound();
         if let Some((file, vol)) = &s.bgm {
-            self.audio.push(AudioCmd::Play { ch: "bgm".into(), file: file.clone(), volume: *vol, looped: true, fade_in: 0.5 });
+            self.audio.push(AudioCmd::Play { ch: "bgm".into(), file: file.clone(), volume: *vol, looped: true, fade_in: 0.5, fade_out: 0.2 });
             self.bgm = Some((file.clone(), *vol));
         }
         self.pc = s.row;

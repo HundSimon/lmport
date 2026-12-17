@@ -36,6 +36,7 @@ pub struct Row {
 
 impl Row {
     pub fn arg(&self, i: usize) -> &str {
+        crate::audit::note(|| format!("arg {}.{}", crate::audit::cmd_key(&self.cmd), i));
         self.args[i - 1].trim()
     }
     pub fn argf(&self, i: usize) -> Option<f32> {
@@ -408,10 +409,11 @@ impl Scenario {
 
     pub fn char_pattern(&self, name: &str, pattern: &str) -> Option<&CharPattern> {
         let m = self.chars.get(name)?;
+        let first = || self.char_first.get(name).and_then(|f| m.get(f));
         if pattern.is_empty() {
-            let first = self.char_first.get(name)?;
-            return m.get(first);
+            return first();
         }
-        m.get(pattern)
+        // A few rows name an expression the sheet lacks; the original shows the default one.
+        m.get(pattern).or_else(|| if pattern == "Off" { None } else { first() })
     }
 }

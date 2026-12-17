@@ -755,7 +755,7 @@ impl App {
 
     // ---- input ----
 
-    const CLICKABLE: [&'static str; 6] = ["Button", "Toggle", "Slider", "Scrollbar", "TMP_InputField", "InputField"];
+    pub const CLICKABLE: [&'static str; 6] = ["Button", "Toggle", "Slider", "Scrollbar", "TMP_InputField", "InputField"];
 
     pub fn press(&mut self, x: f32, y: f32) {
         self.drag = None;
@@ -798,12 +798,9 @@ impl App {
     fn scroll(&mut self, n: NodeId, dy: f32) {
         let content = self.ui.comp(n, "ScrollRect").and_then(|c| self.ui.ref_node(&c.data["m_Content"]));
         let Some(c) = content else { return };
-        let view = self.ui.nodes[n].world;
-        let ext = self.ui.content_extent(c);
-        let max = (ext[1] - view.h).max(0.0);
-        let cur = -self.ui.nodes[c].scroll[1];
-        let next = (cur - dy).clamp(0.0, max);
-        self.ui.nodes[c].scroll[1] = -next;
+        let (lo, hi) = self.ui.scroll_range(self.ui.nodes[n].world, c);
+        let next = (self.ui.nodes[c].scroll[1] + dy).clamp(lo, hi);
+        self.ui.nodes[c].scroll[1] = next;
     }
 
     fn slide(&mut self, n: NodeId, x: f32) {
@@ -1240,11 +1237,11 @@ impl App {
                 }
             }
         }
-        // Newest at the bottom: scroll to the end after layout.
+        // Newest at the bottom: scroll to the bottom end after layout.
         self.ui.layout();
-        let view = self.ui.nodes[content].parent.map(|p| self.ui.nodes[p].world.h).unwrap_or(0.0);
-        let ext = self.ui.content_extent(content);
-        self.ui.nodes[content].scroll[1] = -(ext[1] - view).max(0.0);
+        if let Some(view) = self.ui.nodes[content].parent.map(|p| self.ui.nodes[p].world) {
+            self.ui.nodes[content].scroll[1] = self.ui.scroll_range(view, content).0;
+        }
     }
 
     fn close_backlog(&mut self) {

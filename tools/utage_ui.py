@@ -34,7 +34,7 @@ from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
 # Fields that only matter to the Unity editor or to input navigation.
 SKIP = {
     "m_GameObject", "m_Enabled", "m_Script", "m_Name", "m_EditorClassIdentifier",
-    "m_Navigation", "m_Material", "m_RaycastPadding", "m_RaycastTarget",
+    "m_Navigation", "m_Material", "m_RaycastPadding",
     "m_OnCullStateChanged", "m_sharedMaterial", "m_fontSharedMaterials",
     "m_fontMaterial", "m_fontMaterials", "m_Maskable", "m_fontColorGradientPreset",
     "m_spriteAsset", "m_StyleSheet", "m_TextStyleHashCode", "m_EditorClassIdentifier",

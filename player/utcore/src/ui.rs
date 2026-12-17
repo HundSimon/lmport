@@ -69,6 +69,8 @@ pub struct Node {
     pub alpha: f32,
     /// Scroll offset applied to children (ScrollRect content).
     pub scroll: [f32; 2],
+    /// The scroll the last layout placed the children with.
+    pub laid_scroll: [f32; 2],
     /// Runtime text override (message text, names, labels).
     pub text: Option<String>,
     /// Runtime image override: a pak image key.
@@ -213,6 +215,7 @@ impl Ui {
                 clip: None,
                 alpha: 1.0,
                 scroll: [0.0, 0.0],
+                laid_scroll: [0.0, 0.0],
                 text: None,
                 image: None,
                 tint: None,
@@ -499,10 +502,10 @@ impl Ui {
             // The handle shows the visible fraction and the scroll position (top = 1).
             if let (Some(content), Some(bar)) = (content, bar) {
                 let view = self.nodes[n].world.h.max(1.0);
-                let total = self.content_extent(content)[1].max(view);
-                let size = (view / total).clamp(0.0, 1.0);
-                let max = total - view;
-                let value = if max > 0.5 { 1.0 - (-self.nodes[content].scroll[1] / max).clamp(0.0, 1.0) } else { 1.0 };
+                let (top, bottom) = self.content_bounds(content);
+                let size = (view / (bottom - top).max(view)).clamp(0.0, 1.0);
+                let (lo, hi) = self.scroll_range(self.nodes[n].world, content);
+                let value = if hi - lo > 0.5 { ((self.nodes[content].scroll[1] - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 1.0 };
                 if let Some(h) = self.comp(bar, "Scrollbar").and_then(|sb| self.ref_node(&sb.data["m_HandleRect"])) {
                     let lo = (1.0 - size) * value;
                     let (amin, amax) = ([0.0, lo], [1.0, lo + size]);
@@ -517,7 +520,8 @@ impl Ui {
                 continue;
             }
             if let (Some(content), Some(bar)) = (content, bar) {
-                let need = self.content_extent(content)[1] > self.nodes[n].world.h + 0.5;
+                let (top, bottom) = self.content_bounds(content);
+                let need = bottom - top > self.nodes[n].world.h + 0.5;
                 if self.nodes[bar].active != need {
                     self.nodes[bar].active = need;
                     changed = true;
@@ -558,6 +562,7 @@ impl Ui {
         }
         let kids = self.nodes[n].children.clone();
         let scroll = self.nodes[n].scroll;
+        self.nodes[n].laid_scroll = scroll;
         let inner = Rect { x: world.x + scroll[0], y: world.y + scroll[1], ..world };
         // Layout groups size and place their children first.
         let placed = self.group_layout(n, inner, &kids);
@@ -779,7 +784,37 @@ impl Ui {
         Some(out)
     }
 
-    /// The total size the children of a layout group need (for scrolling).
+    /// The top and bottom of a scroll view's content and its children, as
+    /// if unscrolled. Content may grow down (a gallery grid) or up from a
+    /// bottom pivot (the backlog), so both edges count.
+    pub fn content_bounds(&self, n: NodeId) -> (f32, f32) {
+        let w = self.nodes[n].world;
+        let ls = self.nodes[n].laid_scroll[1];
+        let (mut top, mut bottom) = (w.y, w.y + w.h);
+        for &k in &self.nodes[n].children {
+            if !self.nodes[k].active || self.nodes[k].dead {
+                continue;
+            }
+            let r = self.nodes[k].world;
+            top = top.min(r.y - ls);
+            bottom = bottom.max(r.y + r.h - ls);
+        }
+        (top, bottom)
+    }
+
+    /// The allowed values of `scroll[1]` for content shown in `view`: the
+    /// content must cover the view. (0, 0) when it fits.
+    pub fn scroll_range(&self, view: Rect, content: NodeId) -> (f32, f32) {
+        let (top, bottom) = self.content_bounds(content);
+        if bottom - top <= view.h + 0.5 {
+            return (0.0, 0.0);
+        }
+        ((view.y + view.h - bottom).min(0.0), (view.y - top).max(0.0))
+    }
+
+    /// The total size the children of a layout group need (for scrolling),
+    /// measured as if unscrolled: the children's rects include the scroll
+    /// they were laid out with, which may be older than `scroll`.
     pub fn content_extent(&self, n: NodeId) -> [f32; 2] {
         let w = self.nodes[n].world;
         let mut max = [w.x + w.w, w.y + w.h];
@@ -791,7 +826,8 @@ impl Ui {
             max[0] = max[0].max(r.x + r.w);
             max[1] = max[1].max(r.y + r.h);
         }
-        [max[0] - w.x, max[1] - w.y]
+        let s = self.nodes[n].laid_scroll;
+        [max[0] - s[0] - w.x, max[1] - s[1] - w.y]
     }
 
     /// Topmost visible node under a point that has one of the components.
@@ -813,13 +849,52 @@ impl Ui {
                 return;
             }
         }
-        let inside = node.world.contains(x, y) && node.clip.map_or(true, |c| c.contains(x, y));
-        if inside && node.comps.iter().any(|c| c.enabled && kinds.contains(&c.kind.as_str())) {
-            *best = Some(n);
+        if node.comps.iter().any(|c| c.enabled && kinds.contains(&c.kind.as_str())) {
+            // Unity hits graphics, then hands the click to the nearest
+            // handler above. A handler with no graphic of its own is hit
+            // through its children's (a gallery tile's frame and picture).
+            let own = node.world.contains(x, y) && node.clip.map_or(true, |c| c.contains(x, y));
+            let inside = if self.has_ray_graphic(n) || !self.subtree_has_graphic(n) {
+                own
+            } else {
+                node.children.iter().any(|&k| self.graphic_at(k, x, y))
+            };
+            if inside {
+                *best = Some(n);
+            }
         }
         for &k in &node.children {
             self.hit_walk(k, x, y, kinds, best);
         }
+    }
+
+    const GRAPHICS: [&'static str; 4] = ["Image", "RawImage", "TextMeshProUGUI", "Text"];
+
+    /// A graphic on the node that takes clicks (raycast target).
+    fn has_ray_graphic(&self, n: NodeId) -> bool {
+        self.nodes[n].comps.iter().any(|c| {
+            c.enabled && Self::GRAPHICS.contains(&c.kind.as_str()) && c.data["m_RaycastTarget"].as_i64() != Some(0)
+        })
+    }
+
+    fn subtree_has_graphic(&self, n: NodeId) -> bool {
+        let node = &self.nodes[n];
+        node.active && !node.dead && (self.has_ray_graphic(n) || node.children.iter().any(|&k| self.subtree_has_graphic(k)))
+    }
+
+    /// A visible click-taking graphic at the point, in this subtree.
+    fn graphic_at(&self, n: NodeId, x: f32, y: f32) -> bool {
+        let node = &self.nodes[n];
+        if !node.active || node.dead {
+            return false;
+        }
+        if let Some(cg) = self.comp(n, "CanvasGroup") {
+            if cg.data["m_BlocksRaycasts"].as_i64() == Some(0) {
+                return false;
+            }
+        }
+        let here = node.world.contains(x, y) && node.clip.map_or(true, |c| c.contains(x, y));
+        (here && self.has_ray_graphic(n)) || node.children.iter().any(|&k| self.graphic_at(k, x, y))
     }
 
     /// Draw order: every visible node, parents before children.

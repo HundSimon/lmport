@@ -973,6 +973,10 @@ fn play_audio(app: &mut App, mixer: &audio::Shared, cache: &mut HashMap<String, 
     for c in cmds {
         match c {
             AudioCmd::Play { ch, file, volume, looped, .. } => {
+                // UT_AUDIO_LOG=1 traces playback for tests.
+                if std::env::var_os("UT_AUDIO_LOG").is_some() {
+                    eprintln!("AUDIO play {ch} {file} loop={looped}");
+                }
                 let data = match cache.get(&file) {
                     Some(d) => d.clone(),
                     None => match app.e.res.read(&file) {
@@ -1275,6 +1279,18 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
                         app.click(x, y);
                     }
                     ["tap"] => app.e.tap(),
+                    // A swipe: press, move in steps, release (a touch drag on Android).
+                    ["drag", x0, y0, x1, y1] => {
+                        let f = |v: &str| v.parse::<f32>().unwrap_or(0.0);
+                        let (x0, y0, x1, y1) = (f(x0), f(y0), f(x1), f(y1));
+                        app.press(x0, y0);
+                        for i in 1..=10 {
+                            let t = i as f32 / 10.0;
+                            app.motion(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+                        }
+                        app.click(x1, y1);
+                    }
+                    ["wheel", x, y, dy] => app.wheel(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0), dy.parse().unwrap_or(0.0)),
                     ["name", rest @ ..] => {
                         if let Some((p, _)) = editing.take() {
                             text_util.stop();
@@ -1282,6 +1298,47 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
                         }
                     }
                     ["back"] => app.back(),
+                    // Unlock every CG and scene (testing only; not saved unless something saves).
+                    // Name the node a click at (x, y) would reach, and its parents.
+                    ["hit", x, y] => {
+                        let (x, y) = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+                        let mut cur = app.ui.hit(x, y, &App::CLICKABLE);
+                        let mut path = Vec::new();
+                        while let Some(n) = cur {
+                            let nd = &app.ui.nodes[n];
+                            path.push(format!("{}{:?}", nd.name, nd.clip.map(|c| (c.y, c.y + c.h))));
+                            cur = nd.parent;
+                        }
+                        eprintln!("HIT {x},{y}: {}", path.join(" < "));
+                    }
+                    // Each active scroll view: its rect, its content's extent and scroll.
+                    ["scrolls"] => {
+                        for (i, nd) in app.ui.nodes.iter().enumerate() {
+                            let Some(c) = nd.comps.iter().find(|c| c.kind == "ScrollRect") else { continue };
+                            if !nd.active || nd.dead { continue; }
+                            if let Some(ct) = app.ui.ref_node(&c.data["m_Content"]) {
+                                let w = nd.world;
+                                let cw = app.ui.nodes[ct].world;
+                                eprintln!("HIT scroll {i} {} view y={:.0} h={:.0} content y={:.0} h={:.0} ext={:?} scroll={:?}", nd.name, w.y, w.h, cw.y, cw.h, app.ui.content_extent(ct), app.ui.nodes[ct].scroll);
+                            }
+                        }
+                    }
+                    ["rects", prefix] => {
+                        for (i, nd) in app.ui.nodes.iter().enumerate() {
+                            if nd.name.starts_with(prefix) && nd.active && !nd.dead {
+                                let w = nd.world;
+                                eprintln!("HIT rect {i} {} x={:.0} y={:.0} w={:.0} h={:.0}", nd.name, w.x, w.y, w.w, w.h);
+                            }
+                        }
+                    }
+                    ["unlock"] => {
+                        let sc = &app.e.scen;
+                        let cg: Vec<String> = sc.texture_order.iter().filter(|l| sc.textures[*l].kind.eq_ignore_ascii_case("Event")).cloned().collect();
+                        let scenes: Vec<String> = sc.scenes.iter().map(|s| s.label.clone()).collect();
+                        eprintln!("UNLOCK {} cg, {} scenes", cg.len(), scenes.len());
+                        app.e.sys.cg.extend(cg);
+                        app.e.sys.scenes.extend(scenes);
+                    }
                     ["skip", on] => app.e.skip = *on == "1",
                     // Play on its own for n frames: skip, default name, choices
                     // in an order that reaches every branch; stops at the title.

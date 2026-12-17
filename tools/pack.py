@@ -219,7 +219,7 @@ def lpm(path):
 
 
 # Any Noto Sans CJK (or other CJK) .ttc/.otf works; the first face is used.
-FONT_SRC = os.environ.get("LMPORT_FONT", "/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc")
+FONT_SRC = os.environ.get("VNPORT_FONT", "/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc")
 
 
 def font_subset(entries, src=FONT_SRC):

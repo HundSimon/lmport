@@ -1,6 +1,6 @@
-# lmport
+# vnport
 
-lmport runs games made with LiveMaker (LiveNovel) without the original
+vnport runs games made with LiveMaker (LiveNovel) without the original
 Windows runtime. It has two parts. A set of Python tools unpacks a game
 into a single pack file. A player written in Rust runs that pack through
 SDL2 on the desktop (tested on Linux; Windows and macOS should build but
@@ -16,7 +16,7 @@ It also plays visual novels made with Utage, the novel engine for Unity
 the scenario sheets and the game's uGUI screens exported from its Unity
 asset bundles, and the same frontend draws them.
 
-lmport is not affiliated with the authors of LiveMaker or Utage, and it
+vnport is not affiliated with the authors of LiveMaker or Utage, and it
 contains none of their code. It contains no game data: you need your own
 copy of a game to build a pack from it.
 
@@ -41,7 +41,7 @@ Bug reports with the game's name and the script involved are welcome.
 ```
 player/lmcore   the engine: script VM, components, text, saves, LCM cinema
 player/utcore   the Utage engine: scenario commands, uGUI layout, saves
-player/lmapp    SDL2 frontend (desktop binary lmplayer, Android libmain.so)
+player/vnapp    SDL2 frontend (desktop binary vnplayer, Android libmain.so)
 tools/          pack building (Python) and Android build scripts
 android/        Gradle project around SDL2's Android Java glue
 ```
@@ -74,7 +74,7 @@ uv run tools/utage_pack.py /path/to/GameFolder out/mygame
 ```
 
 The font is subset to the characters the game uses and stored in the
-pack. Set `LMPORT_FONT` to use a font other than
+pack. Set `VNPORT_FONT` to use a font other than
 `/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc`.
 
 ## Desktop
@@ -83,12 +83,12 @@ Requirements: Rust and the SDL2 development library.
 
 ```sh
 cd player
-cargo run --release --bin lmplayer -- ../out/mygame/game.pak
+cargo run --release --bin vnplayer -- ../out/mygame/game.pak
 ```
 
 Right click opens the system menu and closes menus, as in the original.
 Saves go to SDL's preference directory, for example
-`~/.local/share/LMPort/<title>/` on Linux.
+`~/.local/share/VNPort/<title>/` on Linux.
 
 ## Android
 
@@ -98,19 +98,19 @@ press or the Back button is a right click.
 
 ### One-time setup
 
-Everything goes under `$LMPORT_HOME` (default `~/.local/share/lmport`).
+Everything goes under `$VNPORT_HOME` (default `~/.local/share/vnport`).
 The NDK refuses paths with spaces, so keep it out of such paths.
 
-1. JDK 17. Set `LMPORT_JAVA_HOME` if it isn't at
+1. JDK 17. Set `VNPORT_JAVA_HOME` if it isn't at
    `/usr/lib/jvm/java-17-openjdk`.
 2. Android command-line tools, unpacked to
-   `$LMPORT_HOME/android-sdk/cmdline-tools/latest`. Then install the rest
+   `$VNPORT_HOME/android-sdk/cmdline-tools/latest`. Then install the rest
    (read and accept the SDK licences yourself when asked):
 
    ```sh
    tools/sdkmanager.sh "platforms;android-34" "build-tools;35.0.0" "ndk;27.3.13750724"
    ```
-3. SDL2 2.32.10 source, unpacked to `$LMPORT_HOME/SDL2-2.32.10`.
+3. SDL2 2.32.10 source, unpacked to `$VNPORT_HOME/SDL2-2.32.10`.
 4. Rust targets and cargo-ndk:
 
    ```sh
@@ -124,10 +124,10 @@ The NDK refuses paths with spaces, so keep it out of such paths.
 tools/build_android.sh out/mygame/game.pak mygame "My Game"
 ```
 
-This writes `dist/mygame.apk` with the package name `io.lmport.mygame`.
+This writes `dist/mygame.apk` with the package name `io.vnport.mygame`.
 The title is optional and defaults to the project name in the pack.
-`LMPORT_ICON=icon.png` sets a launcher icon, and `LMPORT_VERSION` sets the
-version code. `LMPORT_ABIS=x86_64` builds an emulator-only APK instead.
+`VNPORT_ICON=icon.png` sets a launcher icon, and `VNPORT_VERSION` sets the
+version code. `VNPORT_ABIS=x86_64` builds an emulator-only APK instead.
 
 ### Signing
 
@@ -136,20 +136,20 @@ fine for your own devices. To sign with your own key, create a PKCS12
 keystore and put its passphrase in a file:
 
 ```sh
-mkdir -p ~/.local/share/lmport/signing
+mkdir -p ~/.local/share/vnport/signing
 keytool -genkeypair -storetype PKCS12 -keyalg RSA -keysize 4096 -validity 10000 \
-  -alias key -keystore ~/.local/share/lmport/signing/lmport-release.p12
-# then write the passphrase to ~/.local/share/lmport/signing/passphrase
+  -alias key -keystore ~/.local/share/vnport/signing/vnport-release.p12
+# then write the passphrase to ~/.local/share/vnport/signing/passphrase
 ```
 
 `build_android.sh` signs with it automatically. `tools/sign_apk.sh` re-signs
-existing APKs. `LMPORT_KS`, `LMPORT_KS_ALIAS` and `LMPORT_KS_PASS_FILE`
+existing APKs. `VNPORT_KS`, `VNPORT_KS_ALIAS` and `VNPORT_KS_PASS_FILE`
 point it elsewhere. Keep the keystore and passphrase out of the repository:
 Android only installs an update signed with the same key.
 
 ## Testing and debugging
 
-`lmplayer` reads a few environment variables for scripted runs:
+`vnplayer` reads a few environment variables for scripted runs:
 
 | Variable | Effect |
 | --- | --- |
@@ -179,7 +179,7 @@ the engine.
 
 ## Licence
 
-lmport is free software under the GNU General Public License, version 3
+vnport is free software under the GNU General Public License, version 3
 or (at your option) any later version. See [LICENSE](LICENSE).
 
 Third-party parts:

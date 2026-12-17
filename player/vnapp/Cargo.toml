@@ -1,5 +1,5 @@
 [package]
-name = "lmapp"
+name = "vnapp"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
@@ -9,7 +9,7 @@ name = "main"
 crate-type = ["rlib", "cdylib"]
 
 [[bin]]
-name = "lmplayer"
+name = "vnplayer"
 path = "src/bin.rs"
 
 [dependencies]

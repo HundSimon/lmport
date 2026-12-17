@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package io.lmport;
+package io.vnport;
 
 import org.libsdl.app.SDLActivity;
 

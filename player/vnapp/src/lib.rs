@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! SDL2 frontend for lmcore: window, rendering, audio, input, saves.
 //!
-//! Desktop: `lmplayer [game.pak]`. Android: SDLActivity loads libmain.so
+//! Desktop: `vnplayer [game.pak]`. Android: SDLActivity loads libmain.so
 //! and calls `SDL_main`, which opens `game.pak` from the APK assets.
 
 mod audio;
@@ -375,7 +375,8 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
     let gw = game_j["width"].as_u64().unwrap_or(800) as u32;
     let gh = game_j["height"].as_u64().unwrap_or(600) as u32;
     let id: String = title.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let save_dir = PathBuf::from(sdl2::filesystem::pref_path("LMPort", if id.is_empty() { "game" } else { &id }).map_err(|e| e.to_string())?);
+    // "VNPort" is the project's old name; kept so existing saves stay where they are.
+    let save_dir = PathBuf::from(sdl2::filesystem::pref_path("VNPort", if id.is_empty() { "game" } else { &id }).map_err(|e| e.to_string())?);
 
     // Audio.
     let mixer: audio::Shared = Arc::new(std::sync::Mutex::new(audio::MixerState { master: 1.0, ..Default::default() }));
@@ -796,11 +797,11 @@ pub extern "C" fn SDL_main(_argc: i32, _argv: *const *const i8) -> i32 {
     match std::panic::catch_unwind(|| run(None)) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => {
-            log(&format!("lmplayer: {e}"));
+            log(&format!("vnplayer: {e}"));
             1
         }
         Err(_) => {
-            log("lmplayer: panic");
+            log("vnplayer: panic");
             2
         }
     }

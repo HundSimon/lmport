@@ -156,8 +156,8 @@ CJK_FONTS = {
 
 
 # Unity's built-in font (LegacyRuntime) is Arial; Liberation Sans has the
-# same metrics. Set LMPORT_LATIN_FONT to use another file.
-LATIN_SRC = os.environ.get("LMPORT_LATIN_FONT", "/usr/share/fonts/liberation/LiberationSans-Regular.ttf")
+# same metrics. Set VNPORT_LATIN_FONT to use another file.
+LATIN_SRC = os.environ.get("VNPORT_LATIN_FONT", "/usr/share/fonts/liberation/LiberationSans-Regular.ttf")
 
 
 def legacy_font(ui):
@@ -185,8 +185,8 @@ def legacy_font(ui):
 
 
 # TMP's "NotoSans" (atlas only, so not extractable) is Noto Sans; its Latin letters are wider than the
-# CJK family's, so lines wrap differently without it. Set LMPORT_NOTOSANS to use another file.
-NOTO_SRC = os.environ.get("LMPORT_NOTOSANS", "/usr/share/fonts/noto/NotoSans-Regular.ttf")
+# CJK family's, so lines wrap differently without it. Set VNPORT_NOTOSANS to use another file.
+NOTO_SRC = os.environ.get("VNPORT_NOTOSANS", "/usr/share/fonts/noto/NotoSans-Regular.ttf")
 
 
 def tmp_noto_fonts(scen, ui):

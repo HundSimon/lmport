@@ -1304,7 +1304,8 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
     let game: serde_json::Value = serde_json::from_slice(&pak.read("game.json").unwrap_or_default()).unwrap_or_default();
     let title = game["title"].as_str().unwrap_or("Utage").to_string();
     let id: String = game["project"].as_str().unwrap_or("game").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-    let save_dir = PathBuf::from(sdl2::filesystem::pref_path("LMPort", &id).map_err(|e| e.to_string())?);
+    // "VNPort" is the project's old name; kept so existing saves stay where they are.
+    let save_dir = PathBuf::from(sdl2::filesystem::pref_path("VNPort", &id).map_err(|e| e.to_string())?);
     let mut app = App::new(Box::new(pak))?;
     if let Ok(s) = std::fs::read_to_string(save_dir.join("system.json")) {
         app.load_system_json(&s);

@@ -20,7 +20,7 @@ android {
     namespace 'org.libsdl.app'
     compileSdkVersion 34
     defaultConfig {
-        applicationId "io.lmport.${gameId}"
+        applicationId "io.vnport.${gameId}"
         minSdkVersion 21
         targetSdkVersion 34
         versionCode ver

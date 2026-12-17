@@ -2,7 +2,7 @@
 fn main() {
     let path = std::env::args().nth(1);
     if let Err(e) = main::run(path.as_deref()) {
-        eprintln!("lmplayer: {e}");
+        eprintln!("vnplayer: {e}");
         std::process::exit(1);
     }
 }

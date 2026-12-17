@@ -126,8 +126,8 @@ tools/build_android.sh out/mygame/game.pak mygame "My Game"
 
 This writes `dist/mygame.apk` with the package name `io.vnport.mygame`.
 The title is optional and defaults to the project name in the pack.
-`VNPORT_ICON=icon.png` sets a launcher icon, and `VNPORT_VERSION` sets the
-version code. `VNPORT_ABIS=x86_64` builds an emulator-only APK instead.
+`VNPORT_ICON=icon.png` sets a launcher icon, `VNPORT_VERSION` sets the
+version code and `VNPORT_VERSION_NAME` the version shown to users. `VNPORT_ABIS=x86_64` builds an emulator-only APK instead.
 
 ### Signing
 

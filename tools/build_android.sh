@@ -19,6 +19,7 @@
 #   VNPORT_ICON       square PNG for the launcher icon (default: icon.png
 #                     next to the pak, if there is one)
 #   VNPORT_VERSION    integer versionCode (default 1)
+#   VNPORT_VERSION_NAME  version shown to users (default 1.0.<versionCode>)
 #   VNPORT_NO_SIGN=1  skip release signing (see tools/sign_apk.sh)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -97,7 +98,7 @@ fi
 echo "== $id: $title"
 (cd "$ROOT/android" && ./gradlew --no-daemon -q assembleRelease \
    -PgameId="$id" -PgameTitle="$title" -PgameDir="$stage" -Pabis="${ABIS[*]}" \
-   -PgameVersion="${VNPORT_VERSION:-1}")
+   -PgameVersion="${VNPORT_VERSION:-1}" -PgameVersionName="${VNPORT_VERSION_NAME:-1.0.${VNPORT_VERSION:-1}}")
 mkdir -p "$ROOT/dist"
 suffix=""; [ "${ABIS[*]}" = "armeabi-v7a arm64-v8a" ] || suffix="-${ABIS[*]// /-}"
 out="$ROOT/dist/$id$suffix.apk"

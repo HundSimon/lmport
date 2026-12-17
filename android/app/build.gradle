@@ -2,6 +2,8 @@
 //   gameId     short id used in the package name, e.g. mygame
 //   gameTitle  launcher label
 //   gameDir    directory holding game.pak (and optional icon.png)
+//   gameVersion      integer versionCode
+//   gameVersionName  version shown to users (default 1.0.<versionCode>)
 apply plugin: 'com.android.application'
 
 def gameId = project.findProperty('gameId') ?: 'game'
@@ -9,6 +11,7 @@ def gameTitle = project.findProperty('gameTitle') ?: 'LiveMaker Game'
 def gameDir = project.findProperty('gameDir') ?: "${rootDir}/stage"
 def abis = (project.findProperty('abis') ?: 'armeabi-v7a arm64-v8a').split(' ')
 def ver = (project.findProperty('gameVersion') ?: '1').toInteger()
+def verName = project.findProperty('gameVersionName') ?: "1.0.${ver}"
 
 def keystoreProps = new Properties()
 def keystoreFile = rootProject.file('../tools/keystore.properties')
@@ -24,7 +27,7 @@ android {
         minSdkVersion 21
         targetSdkVersion 34
         versionCode ver
-        versionName "1.0.${ver}"
+        versionName verName
         resValue 'string', 'app_name', gameTitle
         // A game with its own icon ships it as mipmap/game_icon.
         manifestPlaceholders = [appIcon: file("${gameDir}/res/mipmap-mdpi/game_icon.png").exists()
